@@ -1,5 +1,5 @@
 """
-Provide a shared LaTeX-style theme and PNG export for experiment plots.
+Provide a shared LaTeX-style theme and figure export for experiment plots.
 """
 
 from pathlib import Path
@@ -33,11 +33,13 @@ OUTPUT_DIR = Path(__file__).resolve().parent
 
 def save_figure(fig: Figure, filename: str) -> None:
     """
-    Save a PNG in the experiment directory and release the figure.
+    Save a vector PDF and a PNG preview, then release the figure.
     """
 
     try:
         fig.tight_layout()
-        fig.savefig(OUTPUT_DIR / filename, format="png", dpi=200)
+        path = OUTPUT_DIR / filename
+        fig.savefig(path.with_suffix(".pdf"))
+        fig.savefig(path.with_suffix(".png"), dpi=200)
     finally:
         plt.close(fig)
