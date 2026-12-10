@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import date as Date
 from datetime import datetime as DateTime
+from datetime import timedelta as TimeDelta
 from enum import StrEnum
 from typing import Any, Self, cast, overload
 
 import lseg.data as ld
-from lseg.data.content import fundamental_and_reference, historical_pricing
+from lseg.data.content import fundamental_and_reference, historical_pricing, search
 from lseg.data.errors import EndpointError
 from lseg.data.session import Session
 lazy import pandas as pd
@@ -169,6 +170,77 @@ class LsegDataProvider[T = pd.DataFrame]:
         if error := raw_data.get("error"):
             raise EndpointError(message=f"LSEG reference request failed: {error}")
         return parse_raw_table(raw_data)
+
+    def request_option_contracts(
+        self,
+        underlyings: str | Sequence[str],
+        first_expiry: Date,
+        last_expiry: Date | None = None,
+    ) -> dict[str, list[dict[str, object]]]:
+        """
+        Discover indexed equity and index option RICs by underlying and expiry.
+        """
+
+        if last_expiry is not None and last_expiry < first_expiry:
+            raise ValueError("Last expiry must be on or after first expiry.")
+
+        fields = "RIC,ExpiryDate,StrikePrice,CallPutOption,Currency,ContractType"
+        window_limit = 10_000
+        results: dict[str, list[dict[str, object]]] = {}
+        for underlying in self.normalize_asset_names(underlyings):
+            escaped_ric = underlying.replace("'", "''")
+            windows = [(first_expiry, last_expiry)]
+            contracts: list[dict[str, object]] = []
+            while windows:
+                lower, upper = windows.pop()
+                filters = (
+                    f"UnderlyingQuoteRIC eq '{escaped_ric}' and RCSAssetClass eq 'OPT'"
+                    f" and IsChain eq false and ExpiryDate ge {lower.isoformat()}"
+                )
+                if upper is not None:
+                    filters += f" and ExpiryDate le {upper.isoformat()}"
+                response = search.Definition(
+                    view=search.Views.EQUITY_DERIVATIVE_QUOTES,
+                    filter=filters,
+                    order_by="ExpiryDate",
+                    select=fields,
+                    top=window_limit,
+                ).get_data(session=self.session)
+                if not response.is_success or response.errors:
+                    raise EndpointError(
+                        message=f"LSEG option search failed for {underlying}: {response.errors}"
+                    )
+
+                raw = response.data.raw
+                if not isinstance(raw, Mapping):
+                    raise LsegSchemaError(f"Invalid option search response for {underlying}")
+                total = raw.get("Total")
+                hits = raw.get("Hits", [])
+                if (
+                    not isinstance(total, int)
+                    or not isinstance(hits, list)
+                    or len(hits) != min(total, window_limit)
+                    or any(not isinstance(hit, dict) for hit in hits)
+                ):
+                    raise LsegSchemaError(f"Incomplete option search response for {underlying}")
+                if total <= window_limit:
+                    contracts.extend(hits)
+                    continue
+
+                # Bisect on an observed expiry when Search's result window fills.
+                if upper == lower or lower == Date.max:
+                    raise LsegSchemaError(
+                        f"Option search exceeds {window_limit:,} hits for {underlying} on {lower}"
+                    )
+                midpoint = parse_date(hits[len(hits) // 2].get("ExpiryDate"))
+                if midpoint is None or not (
+                    lower <= midpoint.date() <= (upper or Date.max)
+                ):
+                    raise LsegSchemaError(f"Invalid option expiry in search for {underlying}")
+                split = max(midpoint.date(), lower + TimeDelta(days=1))
+                windows.extend(((split, upper), (lower, split - TimeDelta(days=1))))
+            results[underlying] = contracts
+        return results
 
     def request_timeseries_fields(
         self,
