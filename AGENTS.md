@@ -64,8 +64,9 @@ data providers, and diagnostic calculations are separate concerns.
 - List every experiment in `experiments/README.md` with its purpose, run command,
   and outputs. When adding or changing an experiment, add or update its README
   entry as part of the same task.
-- Use `experiments/plotting.py` for the shared LaTeX-style theme and save all
-  experiment figures as local PNG files.
+- Use `experiments/plotting.py` for the shared LaTeX-style theme. Save
+  experiment figures locally in a vector format, typically PDF for direct
+  inclusion in LaTeX. PNG previews may accompany the vector files.
 
 ## Deployment and commit conventions
 
