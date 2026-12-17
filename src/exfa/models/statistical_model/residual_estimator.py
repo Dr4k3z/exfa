@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import partial
+from functools import partial
 from typing import Self, override
 
 import numpy as np
@@ -68,6 +69,22 @@ class ResidualEstimator(ABC):
     @fitted_property
     def covariance(self) -> np.ndarray:
         return self.loadings @ self.loadings.T + self.residual_covariance
+
+    def fit(
+        self,
+        *,
+        systematic_estimator: SystematicEstimatorFactory | None = None,
+        center: bool = True,
+    ) -> Self:
+        """
+        Fit the residual covariance and use the selected systematic estimator for each fit.
+        """
+
+        returns = center_returns(self._returns) if center else self._returns
+        if systematic_estimator is None:
+            systematic_estimator = partial(
+                SystematicEstimator, significance_level=self._significance_level
+            )
 
     def fit(
         self,
