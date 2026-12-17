@@ -114,10 +114,14 @@ from exfa import LsegDataProvider, PandasAdapter, PolarsAdapter
 with LsegDataProvider(adapter=PolarsAdapter()) as lseg:
     classifications = lseg.get_trbc(["ENI.MI", "VOD.L"])
     prices = lseg.get_prices(
-        ["ENI.MI", "VOD.L"], Date(2024, 1, 1), Date(2024, 12, 31),
+        ["ENI.MI", "VOD.L"],
+        Date(2024, 1, 1),
+        Date(2024, 12, 31),
     )
     market_cap = lseg.get_market_cap(
-        ["ENI.MI", "VOD.L"], Date(2024, 1, 1), Date(2024, 12, 31),
+        ["ENI.MI", "VOD.L"],
+        Date(2024, 1, 1),
+        Date(2024, 12, 31),
     )
 
 panel = prices.join(market_cap, on=["date", "asset"], how="left", validate="1:1")
@@ -157,12 +161,19 @@ They should preserve column values, row order, and keys. For example:
 from collections.abc import Sequence
 from exfa.provider.adapters import TableData
 
+
 class RecordsAdapter:
     def shape_raw_data(
-        self, raw_data: TableData, *, index: Sequence[str] = (),
+        self,
+        raw_data: TableData,
+        *,
+        index: Sequence[str] = (),
     ) -> list[dict[str, object]]:
-        return [dict(zip(raw_data, row, strict=True))
-                for row in zip(*raw_data.values(), strict=True)]
+        return [
+            dict(zip(raw_data, row, strict=True))
+            for row in zip(*raw_data.values(), strict=True)
+        ]
+
 
 with LsegDataProvider(adapter=RecordsAdapter()) as lseg:
     rows = lseg.get_trbc(["ENI.MI"])  # list[dict[str, object]]
@@ -176,17 +187,25 @@ loadings, without refitting or substituting the last date's loadings:
 ```python
 from exfa import FundamentalFactorModel
 from exfa.diagnostics import compute_model_regression_report
-from exfa.models.fundamental_model.factors import CountryFactor, InterceptFactor, MomentumFactor
+from exfa.models.fundamental_model.factors import (
+    CountryFactor,
+    InterceptFactor,
+    MomentumFactor,
+)
 
-model = FundamentalFactorModel([
-    InterceptFactor(), CountryFactor(), MomentumFactor("momentum", window=20),
-])
+model = FundamentalFactorModel(
+    [
+        InterceptFactor(),
+        CountryFactor(),
+        MomentumFactor("momentum", window=20),
+    ]
+)
 model.fit(returns=returns, market_data=market_data)
 # With two countries: intercept, country DE, country US, momentum.
 report = compute_model_regression_report(model, continuous_columns=[3])
-print(report.r2)                  # (times,), centered across assets each day
-print(report.vif)                 # (selected continuous columns, times)
-print(report.constraint_error)    # (times,), maximum absolute constraint error
+print(report.r2)  # (times,), centered across assets each day
+print(report.vif)  # (selected continuous columns, times)
+print(report.constraint_error)  # (times,), maximum absolute constraint error
 print(report.fitted_return_corr)  # (times,)
 print(report.n_obs, report.n_dropped, report.dropped_assets)
 ```
