@@ -96,9 +96,7 @@ class SystematicEstimator:
         gamma = self.aspect_ratio
         sqrt_gamma = np.sqrt(gamma)
         _, upper_edge = mp_edges(gamma)
-        edge_scale = (
-            self.num_time ** (-2 / 3) * (1 + sqrt_gamma) ** (4 / 3) * gamma ** (-1 / 6)
-        )
+        edge_scale = self.num_time ** (-2 / 3) * (1 + sqrt_gamma) ** (4 / 3) * gamma ** (-1 / 6)
         quantile = TracyWidomDistribution(beta=1).compute_raw_quantiles(self._level)
         critical_eigenvalue = upper_edge + edge_scale * max(0.0, quantile)
         retained = eigenvalues > critical_eigenvalue

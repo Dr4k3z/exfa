@@ -26,9 +26,7 @@ class ResidualEstimator(ABC):
     def __init__(self, returns: ArrayLike, significance_level: float = 0.95) -> None:
         values = np.asarray(returns)
         if values.ndim != 2 or values.shape[0] == 0 or values.shape[1] < 2:
-            raise ValueError(
-                "returns must have shape (assets, times), with at least two times"
-            )
+            raise ValueError("returns must have shape (assets, times), with at least two times")
         if np.iscomplexobj(values):
             raise ValueError("returns must be real")
 
@@ -88,9 +86,7 @@ class ResidualEstimator(ABC):
             )
 
         residual_covariance = self._estimate_residual_covariance(returns, systematic_estimator)
-        loadings = self._fit_systematic_loadings(
-            returns, residual_covariance, systematic_estimator
-        )
+        loadings = self._fit_systematic_loadings(returns, residual_covariance, systematic_estimator)
         self._loadings = loadings
         self._residual_covariance = residual_covariance
         return self
@@ -128,9 +124,7 @@ class ResidualEstimator(ABC):
             or loadings.shape[0] != self.num_assets
             or not np.isfinite(loadings).all()
         ):
-            raise ValueError(
-                "systematic estimators must return finite (assets, factors) loadings"
-            )
+            raise ValueError("systematic estimators must return finite (assets, factors) loadings")
         if eigenvectors is None:
             return scales * loadings
         return eigenvectors @ (scales * (eigenvectors.T @ loadings))
