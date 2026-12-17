@@ -5,6 +5,7 @@ from .residual_estimator import (
     ResidualEstimator,
 )
 from .statistical_rfm import StatisticalFactorModel
+from .systematic_estimator import SystematicComponentEstimator, SystematicEstimator
 
 __all__ = [
     "GeneralizedRMTResidualEstimator",
@@ -12,4 +13,6 @@ __all__ = [
     "MPBulkEstimator",
     "ResidualEstimator",
     "StatisticalFactorModel",
+    "SystematicComponentEstimator",
+    "SystematicEstimator",
 ]

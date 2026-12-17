@@ -2,6 +2,19 @@ import numpy as np
 from scipy.linalg import eigh
 
 
+def center_returns(returns: np.ndarray) -> np.ndarray:
+    """
+    Remove each asset's time mean, preserving exact zeros for constant rows.
+    """
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        centered = returns - returns[:, :1]
+        centered -= centered.mean(axis=1, keepdims=True)
+    if not np.isfinite(centered).all():
+        raise ValueError("returns produce nonfinite centered values")
+    return centered
+
+
 def top_sample_eigenvalues(R: np.ndarray, k: int) -> np.ndarray:
     """
     Compute the k largest eigenvalues of the uncentered second moment R @ R.T / T.

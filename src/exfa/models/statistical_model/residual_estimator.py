@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from functools import partial
 from typing import Self, override
 
 import numpy as np
@@ -9,9 +10,9 @@ from numpy.typing import ArrayLike
 
 from exfa.models.rfm import fitted_property
 from exfa.rmt.marchenko_pastur import mp_positive_quantiles
-from exfa.rmt.utils import sample_eigenvalues
+from exfa.rmt.utils import center_returns, sample_eigenvalues
 
-from .systematic_estimator import SystematicEstimator
+from .systematic_estimator import SystematicEstimator, SystematicEstimatorFactory
 
 
 class ResidualEstimator(ABC):
@@ -19,7 +20,7 @@ class ResidualEstimator(ABC):
     Fit an RMT factor model to returns with assets in rows and observations in columns.
 
     significance_level is the cumulative Tracy-Widom probability (1 - alpha).
-    All variants center each asset before estimating covariance.
+    All variants center each asset by default before estimating covariance.
     """
 
     def __init__(self, returns: ArrayLike, significance_level: float = 0.95) -> None:
@@ -70,44 +71,69 @@ class ResidualEstimator(ABC):
     def covariance(self) -> np.ndarray:
         return self.loadings @ self.loadings.T + self.residual_covariance
 
-    def fit(self) -> Self:
-        with np.errstate(over="ignore", invalid="ignore"):
-            centered_returns = self._returns - self._returns[:, :1]
-            centered_returns -= centered_returns.mean(axis=1, keepdims=True)
-        if not np.isfinite(centered_returns).all():
-            raise ValueError("returns produce nonfinite centered values")
+    def fit(
+        self,
+        *,
+        systematic_estimator: SystematicEstimatorFactory | None = None,
+        center: bool = True,
+    ) -> Self:
+        """
+        Fit the residual covariance and use the selected systematic estimator for each fit.
+        """
 
-        residual_covariance = self._estimate_residual_covariance(centered_returns)
-        loadings = self._fit_systematic_loadings(centered_returns, residual_covariance)
+        returns = center_returns(self._returns) if center else self._returns
+        if systematic_estimator is None:
+            systematic_estimator = partial(
+                SystematicEstimator, significance_level=self._significance_level
+            )
+
+        residual_covariance = self._estimate_residual_covariance(returns, systematic_estimator)
+        loadings = self._fit_systematic_loadings(
+            returns, residual_covariance, systematic_estimator
+        )
         self._loadings = loadings
         self._residual_covariance = residual_covariance
         return self
 
     @abstractmethod
-    def _estimate_residual_covariance(self, centered_returns: np.ndarray) -> np.ndarray: ...
+    def _estimate_residual_covariance(
+        self, returns: np.ndarray, systematic_estimator: SystematicEstimatorFactory
+    ) -> np.ndarray: ...
 
     def _fit_systematic_loadings(
-        self, centered_returns: np.ndarray, residual_covariance: np.ndarray
+        self,
+        returns: np.ndarray,
+        residual_covariance: np.ndarray,
+        systematic_estimator: SystematicEstimatorFactory,
     ) -> np.ndarray:
         diagonal = residual_covariance.diagonal()
+        eigenvectors = None
         if np.count_nonzero(residual_covariance) == np.count_nonzero(diagonal):
             if not np.any(diagonal):
                 return np.empty((self.num_assets, 0))
 
             scales = np.sqrt(diagonal)[:, None]
-            systematic = SystematicEstimator(
-                centered_returns / scales, self._significance_level
-            ).fit()
-            return scales * systematic.loadings
+            whitened_returns = returns / scales
+        else:
+            eigenvalues, eigenvectors = np.linalg.eigh(residual_covariance)
+            if np.any(eigenvalues <= 0):
+                raise ValueError("residual covariance must be positive definite")
 
-        eigenvalues, eigenvectors = np.linalg.eigh(residual_covariance)
-        if np.any(eigenvalues <= 0):
-            raise ValueError("residual covariance must be positive definite")
+            scales = np.sqrt(eigenvalues)[:, None]
+            whitened_returns = eigenvectors @ ((eigenvectors.T @ returns) / scales)
 
-        scales = np.sqrt(eigenvalues)[:, None]
-        whitened_returns = eigenvectors @ ((eigenvectors.T @ centered_returns) / scales)
-        systematic = SystematicEstimator(whitened_returns, self._significance_level).fit()
-        return eigenvectors @ (scales * (eigenvectors.T @ systematic.loadings))
+        loadings = systematic_estimator(whitened_returns).fit().loadings
+        if (
+            loadings.ndim != 2
+            or loadings.shape[0] != self.num_assets
+            or not np.isfinite(loadings).all()
+        ):
+            raise ValueError(
+                "systematic estimators must return finite (assets, factors) loadings"
+            )
+        if eigenvectors is None:
+            return scales * loadings
+        return eigenvectors @ (scales * (eigenvectors.T @ loadings))
 
 
 class MPBulkEstimator(ResidualEstimator):
@@ -132,16 +158,18 @@ class MPBulkEstimator(ResidualEstimator):
         return float(self.residual_covariance[0, 0])
 
     @override
-    def _estimate_residual_covariance(self, centered_returns: np.ndarray) -> np.ndarray:
+    def _estimate_residual_covariance(
+        self, returns: np.ndarray, systematic_estimator: SystematicEstimatorFactory
+    ) -> np.ndarray:
         with np.errstate(over="ignore", invalid="ignore"):
             try:
-                eigenvalues = sample_eigenvalues(centered_returns)
+                eigenvalues = sample_eigenvalues(returns)
             except np.linalg.LinAlgError as error:
                 raise ValueError("could not decompose the sample covariance") from error
         if not np.isfinite(eigenvalues).all():
             raise ValueError("returns produce a nonfinite sample spectrum")
 
-        tolerance = np.finfo(float).eps * max(centered_returns.shape) * eigenvalues[0]
+        tolerance = np.finfo(float).eps * max(returns.shape) * eigenvalues[0]
         positive = eigenvalues[eigenvalues > tolerance]
         rank = positive.size
         if rank == 0:
@@ -184,8 +212,10 @@ class _IterativeResidualEstimator(ResidualEstimator):
     def _regularize(self, covariance: np.ndarray) -> np.ndarray: ...
 
     @override
-    def _estimate_residual_covariance(self, centered_returns: np.ndarray) -> np.ndarray:
-        scaled_returns = centered_returns / np.sqrt(self.num_time)
+    def _estimate_residual_covariance(
+        self, returns: np.ndarray, systematic_estimator: SystematicEstimatorFactory
+    ) -> np.ndarray:
+        scaled_returns = returns / np.sqrt(self.num_time)
         with np.errstate(over="ignore", invalid="ignore"):
             sample_covariance = scaled_returns @ scaled_returns.T
         if not np.isfinite(sample_covariance).all():
@@ -193,7 +223,9 @@ class _IterativeResidualEstimator(ResidualEstimator):
 
         residual_covariance = self._regularize(sample_covariance)
         for _ in range(self._max_iterations):
-            loadings = self._fit_systematic_loadings(centered_returns, residual_covariance)
+            loadings = self._fit_systematic_loadings(
+                returns, residual_covariance, systematic_estimator
+            )
             candidate = self._regularize(sample_covariance - loadings @ loadings.T)
             updated = (1 - self._damping) * residual_covariance + self._damping * candidate
 

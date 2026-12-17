@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Self
+from collections.abc import Callable
+from typing import Protocol, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -8,6 +9,20 @@ from numpy.typing import ArrayLike
 from exfa.models.rfm import fitted_property
 from exfa.rmt.marchenko_pastur import mp_edges
 from exfa.simulations.distributions import TracyWidomDistribution
+
+
+class SystematicComponentEstimator(Protocol):
+    """
+    Fit systematic loadings in whitened asset coordinates.
+    """
+
+    def fit(self) -> Self: ...
+
+    @property
+    def loadings(self) -> np.ndarray: ...
+
+
+type SystematicEstimatorFactory = Callable[[np.ndarray], SystematicComponentEstimator]
 
 
 class SystematicEstimator:
