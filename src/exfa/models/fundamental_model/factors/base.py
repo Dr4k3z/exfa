@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from operator import ne
 from typing import override
 
 import numpy as np
@@ -113,7 +114,7 @@ class CategoricalFactor(Factor):
 
         self.validate_data(data, shape)
         values = get_feature(data, self.column, shape)
-        if any(value is None or value != value for value in values.flat):
+        if any(value is None or ne(value, value) for value in values.flat):
             raise ValueError(f"Categorical feature {self.column!r} contains missing values")
         return np.unique(values)
 

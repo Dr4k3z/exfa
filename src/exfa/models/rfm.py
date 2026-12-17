@@ -78,15 +78,15 @@ class RiskFactorModel(ABC):
 
     @fitted_property
     def num_assets(self) -> int:
-        return self.returns.shape[0]
+        return int(self.returns.shape[0])
 
     @fitted_property
     def num_times(self) -> int:
-        return self.returns.shape[1]
+        return int(self.returns.shape[1])
 
     @fitted_property
     def num_factors(self) -> int:
-        return self.loadings.shape[1]
+        return int(self.loadings.shape[1])
 
     @staticmethod
     def _validate_returns(returns: ArrayLike) -> np.ndarray:

@@ -29,7 +29,7 @@ class PandasAdapter:
         return frame.set_index(list(index)) if index else frame
 
     def shape_arrow_data(self, table: pa.Table, index: Sequence[str] = ()) -> pd.DataFrame:
-        frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+        frame = cast(pd.DataFrame, table.to_pandas(types_mapper=pd.ArrowDtype))
         if "date" in index:
             frame["date"] = pd.to_datetime(frame["date"])
         return frame.set_index(list(index)) if index else frame

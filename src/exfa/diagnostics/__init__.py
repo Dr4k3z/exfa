@@ -6,8 +6,8 @@ from .regression import (
 )
 
 __all__ = [
-    "RiskFactorDiagnostics",
     "DailyRegressionReport",
+    "RiskFactorDiagnostics",
     "compute_daily_regression_report",
     "compute_model_regression_report",
 ]

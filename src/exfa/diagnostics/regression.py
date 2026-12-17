@@ -5,6 +5,7 @@ from typing import Protocol
 import numpy as np
 
 from exfa.models.fundamental_model.regression import CrossSectionalRegressionResult
+from exfa.models.fundamental_model.regression.cross_sectional import are_valid_factor_indices
 from exfa.models.fundamental_model.regression.wls import LinearConstraint
 
 
@@ -125,13 +126,7 @@ def compute_daily_regression_report(
             "factor_returns must have shape (factors, times) with at least one factor"
         )
     columns = tuple(continuous_columns)
-    if any(
-        isinstance(column, bool)
-        or not isinstance(column, (int, np.integer))
-        or column < 0
-        or column >= num_factors
-        for column in columns
-    ) or len(set(columns)) != len(columns):
+    if not are_valid_factor_indices(columns, num_factors) or len(set(columns)) != len(columns):
         raise ValueError("continuous_columns must contain distinct valid factor indices")
     if constraints and len(constraints) != num_times:
         raise ValueError("constraints must be empty or contain one entry per time")

@@ -54,7 +54,7 @@ class RiskFactorDiagnostics:
 
     @property
     def num_assets(self) -> int:
-        return self._estimated_covariance.shape[0]
+        return int(self._estimated_covariance.shape[0])
 
     @staticmethod
     def subspace_comparison(
@@ -231,7 +231,7 @@ class RiskFactorDiagnostics:
         """
 
         E = self.reconstruct(returns, factor_returns)
-        n, T = E.shape
+        T = E.shape[1]
 
         if T < 3 or max_assets < 2:
             raise ValueError("Need T >= 3 and max_assets >= 2")
