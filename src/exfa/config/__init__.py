@@ -9,5 +9,4 @@ __all__ = [
     "TradingCalendar",
     "normalize_lseg_assets",
     "tables_registry",
-    "TradingCalendar",
 ]

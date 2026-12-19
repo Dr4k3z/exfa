@@ -8,7 +8,9 @@ from datetime import UTC
 from datetime import date as Date
 from datetime import datetime as DateTime
 from datetime import timedelta as TimeDelta
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from itertools import batched
 from typing import Any, Self, cast, overload
 
 import lseg.data as ld
@@ -18,6 +20,7 @@ from lseg.data.session import Session
 lazy import pandas as pd
 
 from exfa.config import normalize_lseg_assets
+from exfa.data_model.products import Product
 from exfa.utils import log_method
 from exfa.utils.logger import logger
 
@@ -57,6 +60,12 @@ DEFAULT_PRICE_FIELDS: tuple[PriceField, ...] = (
     PriceField.VWAP,
     PriceField.VOLUME,
 )
+
+UNDERLYING_QUOTE_FIELDS = {
+    "ExchangeName": "market_venue",
+    "RCSAssetCategoryLeaf": "asset_type",
+    "RCSCurrencyLeaf": "underlying_currency",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,83 +173,313 @@ class LsegDataProvider[T = pd.DataFrame]:
         ).get_data(session=self.session)
 
         if not response.is_success or response.errors:
-            raise EndpointError(message=f"LSEG reference request failed: {response.errors}")
+            codes = extract_lseg_error_codes(response.errors)
+            code = codes.pop() if len(codes) == 1 else None
+            error_args = {"code": code} if isinstance(code, int) else {}
+            raise EndpointError(
+                message=f"LSEG reference request failed: {response.errors}", **error_args
+            )
 
         raw_data = cast(Mapping[str, Any], response.data.raw)
         if error := raw_data.get("error"):
             raise EndpointError(message=f"LSEG reference request failed: {error}")
         return parse_raw_table(raw_data)
 
+    def request_underlying_quotes(
+        self, rics: str | Sequence[str]
+    ) -> dict[str, list[dict[str, object]]]:
+        """
+        Fetch LSEG Search records for exact RICs across asset classes.
+        """
+
+        names = [rics] if isinstance(rics, str) else rics
+        quotes: dict[str, list[dict[str, object]]] = {ric.strip(): [] for ric in names}
+        fields = ",".join(("RIC", *UNDERLYING_QUOTE_FIELDS))
+        for batch in batched(quotes, 100, strict=False):
+            escaped_rics = (ric.replace("'", "''") for ric in batch)
+            filter_values = " ".join(f"'{ric}'" for ric in escaped_rics)
+            batch_quotes = set(batch)
+            response = search.Definition(
+                view=search.Views.SEARCH_ALL,
+                filter=f"RIC in ({filter_values})",
+                select=fields,
+                top=10_000,
+            ).get_data(session=self.session)
+            if not response.is_success or response.errors:
+                raise EndpointError(
+                    message=f"LSEG underlying search failed: {response.errors}"
+                )
+
+            raw = response.data.raw
+            if not isinstance(raw, Mapping):
+                raise LsegSchemaError("Invalid LSEG underlying search response")
+            hits = raw.get("Hits", [])
+            if not isinstance(hits, list) or raw.get("Total") != len(hits):
+                raise LsegSchemaError("Incomplete LSEG underlying search response")
+            for hit in hits:
+                ric = hit.get("RIC") if isinstance(hit, dict) else None
+                if not isinstance(ric, str) or ric not in batch_quotes:
+                    raise LsegSchemaError(f"Unexpected RIC in LSEG underlying search: {ric!r}")
+                quotes[ric].append(hit)
+        return quotes
+
+    def enrich_products(self, products: Sequence[Product]) -> list[Product]:
+        """
+        Populate omitted product metadata with LSEG Search labels.
+        """
+
+        metadata_fields = set(UNDERLYING_QUOTE_FIELDS.values())
+        quotes = self.request_underlying_quotes(
+            [
+                product.underlying_ric
+                for product in products
+                if product.underlying_ric is not None
+                and not metadata_fields.issubset(product.model_fields_set)
+            ]
+        )
+        enriched = []
+        for product in products:
+            hits = quotes.get(product.underlying_ric or "", [])
+            if not hits:
+                enriched.append(product)
+                continue
+            data = product.model_dump(exclude_unset=True)
+            for hit in hits:
+                for source, field in UNDERLYING_QUOTE_FIELDS.items():
+                    if field in product.model_fields_set:
+                        continue
+                    value = hit.get(source)
+                    if not isinstance(value, str):
+                        continue
+                    label = value.strip()
+                    if label and data.setdefault(field, label) != label:
+                        raise LsegSchemaError(
+                            f"Conflicting {source} values for {product.underlying_ric!r}"
+                        )
+            enriched.append(Product.model_validate(data))
+        return enriched
+
     def request_option_contracts(
         self,
         underlyings: str | Sequence[str],
         first_expiry: Date,
         last_expiry: Date | None = None,
+        *,
+        exact_rics: bool = False,
     ) -> dict[str, list[dict[str, object]]]:
         """
         Discover indexed equity and index option RICs by underlying and expiry.
+
+        Try the consolidated US RIC when Search returns no matches for a listing.
         """
 
         if last_expiry is not None and last_expiry < first_expiry:
             raise ValueError("Last expiry must be on or after first expiry.")
 
-        fields = "RIC,ExpiryDate,StrikePrice,CallPutOption,Currency,ContractType"
+        fields = "RIC,ExpiryDate,StrikePrice,CallPutOption,ExerciseStyle,Currency,ContractType"
         window_limit = 10_000
+        rics = [underlyings] if isinstance(underlyings, str) else underlyings
+        names = (
+            dict.fromkeys(ric.strip() for ric in rics)
+            if exact_rics
+            else self.normalize_asset_names(rics)
+        )
         results: dict[str, list[dict[str, object]]] = {}
-        for underlying in self.normalize_asset_names(underlyings):
-            escaped_ric = underlying.replace("'", "''")
+        for underlying in names:
             windows = [(first_expiry, last_expiry)]
             contracts: list[dict[str, object]] = []
+            search_ric = None
             while windows:
                 lower, upper = windows.pop()
-                filters = (
-                    f"UnderlyingQuoteRIC eq '{escaped_ric}' and RCSAssetClass eq 'OPT'"
-                    f" and IsChain eq false and ExpiryDate ge {lower.isoformat()}"
-                )
-                if upper is not None:
-                    filters += f" and ExpiryDate le {upper.isoformat()}"
-                response = search.Definition(
-                    view=search.Views.EQUITY_DERIVATIVE_QUOTES,
-                    filter=filters,
-                    order_by="ExpiryDate",
-                    select=fields,
-                    top=window_limit,
-                ).get_data(session=self.session)
-                if not response.is_success or response.errors:
-                    raise EndpointError(
-                        message=f"LSEG option search failed for {underlying}: {response.errors}"
+                if search_ric is None:
+                    search_ric, total, hits = self._request_initial_option_hits(
+                        underlying, lower, fields, top=window_limit, last_expiry=upper
                     )
-
-                raw = response.data.raw
-                if not isinstance(raw, Mapping):
-                    raise LsegSchemaError(f"Invalid option search response for {underlying}")
-                total = raw.get("Total")
-                hits = raw.get("Hits", [])
-                if (
-                    not isinstance(total, int)
-                    or not isinstance(hits, list)
-                    or len(hits) != min(total, window_limit)
-                    or any(not isinstance(hit, dict) for hit in hits)
-                ):
-                    raise LsegSchemaError(f"Incomplete option search response for {underlying}")
+                else:
+                    total, hits = self._request_option_search_hits(
+                        search_ric, lower, fields, top=window_limit, last_expiry=upper
+                    )
                 if total <= window_limit:
                     contracts.extend(hits)
                     continue
 
                 # Bisect on an observed expiry when Search's result window fills.
                 if upper == lower or lower == Date.max:
-                    raise LsegSchemaError(
-                        f"Option search exceeds {window_limit:,} hits for {underlying} on {lower}"
+                    contracts.extend(
+                        self._request_option_strike_windows(
+                            search_ric, lower, fields, window_limit
+                        )
                     )
+                    continue
                 midpoint = parse_date(hits[len(hits) // 2].get("ExpiryDate"))
-                if midpoint is None or not (
-                    lower <= midpoint.date() <= (upper or Date.max)
-                ):
+                if midpoint is None or not (lower <= midpoint.date() <= (upper or Date.max)):
                     raise LsegSchemaError(f"Invalid option expiry in search for {underlying}")
                 split = max(midpoint.date(), lower + TimeDelta(days=1))
                 windows.extend(((split, upper), (lower, split - TimeDelta(days=1))))
             results[underlying] = contracts
         return results
+
+    def _request_option_strike_windows(
+        self, underlying: str, expiry: Date, fields: str, window_limit: int
+    ) -> list[dict[str, object]]:
+        """
+        Recover a crowded expiry through strike windows without splitting a strike's quotes.
+        """
+
+        contracts: list[dict[str, object]] = []
+        lower = Decimal(0)
+        while True:
+            total, hits = self._request_option_search_hits(
+                underlying,
+                expiry,
+                fields,
+                top=window_limit,
+                last_expiry=expiry,
+                strike_filter=f"StrikePrice gt {lower:f}",
+                order_by="StrikePrice",
+            )
+            if total <= window_limit:
+                contracts.extend(hits)
+                return contracts
+            try:
+                strikes = [Decimal(str(hit["StrikePrice"])) for hit in hits]
+            except (InvalidOperation, KeyError) as error:
+                raise LsegSchemaError(
+                    f"Invalid option strike in search for {underlying}"
+                ) from error
+            if any(not strike.is_finite() or strike <= lower for strike in strikes):
+                raise LsegSchemaError(f"Invalid option strike in search for {underlying}")
+            boundary = strikes[-1]
+            if any(strike > boundary for strike in strikes):
+                raise LsegSchemaError(f"Unordered option strikes in search for {underlying}")
+            contracts.extend(
+                hit for hit, strike in zip(hits, strikes, strict=True) if strike < boundary
+            )
+            count, boundary_hits = self._request_option_search_hits(
+                underlying,
+                expiry,
+                fields,
+                top=window_limit,
+                last_expiry=expiry,
+                strike_filter=f"StrikePrice eq {boundary:f}",
+            )
+            if not 0 < count <= window_limit:
+                raise LsegSchemaError(
+                    f"Cannot retrieve all option RICs for {underlying} on {expiry} at {boundary}"
+                )
+            contracts.extend(boundary_hits)
+            lower = boundary
+
+    def discover_maturity_dates(
+        self, underlyings: str | Sequence[str], first_expiry: Date, max_maturities: int
+    ) -> dict[str, list[Date]]:
+        """
+        Discover the nearest distinct option expiry dates for each underlying RIC.
+        """
+
+        if max_maturities < 1:
+            raise ValueError("Maximum maturities must be positive.")
+        rics = [underlyings] if isinstance(underlyings, str) else underlyings
+        results: dict[str, list[Date]] = {}
+        for ric in dict.fromkeys(name.strip() for name in rics):
+            dates: list[Date] = []
+            lower = first_expiry
+            search_ric = None
+            for _ in range(max_maturities):
+                if search_ric is None:
+                    search_ric, total, hits = self._request_initial_option_hits(
+                        ric, lower, "ExpiryDate", top=1
+                    )
+                else:
+                    total, hits = self._request_option_search_hits(
+                        search_ric, lower, "ExpiryDate", top=1
+                    )
+                if not hits:
+                    break
+                expiry = parse_date(hits[0].get("ExpiryDate"))
+                if expiry is None or expiry.date() < lower:
+                    raise LsegSchemaError(f"Invalid option expiry in search for {ric}")
+                maturity_date = expiry.date()
+                dates.append(maturity_date)
+                if total == 1 or maturity_date == Date.max:
+                    break
+                lower = maturity_date + TimeDelta(days=1)
+            results[ric] = dates
+        return results
+
+    def _request_initial_option_hits(
+        self,
+        underlying: str,
+        first_expiry: Date,
+        fields: str,
+        *,
+        top: int,
+        last_expiry: Date | None = None,
+    ) -> tuple[str, int, list[dict[str, object]]]:
+        total, hits = self._request_option_search_hits(
+            underlying, first_expiry, fields, top=top, last_expiry=last_expiry
+        )
+        if hits:
+            return underlying, total, hits
+
+        root, _, suffix = underlying.rpartition(".")
+        if not root or suffix not in {"OQ", "N"}:
+            return underlying, total, hits
+
+        consolidated_rics = (f"{root}.O",) if suffix == "OQ" else (root, f"{root}.K")
+        for ric in consolidated_rics:
+            total, hits = self._request_option_search_hits(
+                ric, first_expiry, fields, top=top, last_expiry=last_expiry
+            )
+            if hits:
+                return ric, total, hits
+        return underlying, total, hits
+
+    def _request_option_search_hits(
+        self,
+        underlying: str,
+        first_expiry: Date,
+        fields: str,
+        *,
+        top: int,
+        last_expiry: Date | None = None,
+        strike_filter: str | None = None,
+        order_by: str = "ExpiryDate",
+    ) -> tuple[int, list[dict[str, object]]]:
+        escaped_ric = underlying.replace("'", "''")
+        filters = (
+            f"UnderlyingQuoteRIC eq '{escaped_ric}' and RCSAssetClass eq 'OPT'"
+            f" and IsChain eq false and ExpiryDate ge {first_expiry.isoformat()}"
+        )
+        if last_expiry is not None:
+            filters += f" and ExpiryDate le {last_expiry.isoformat()}"
+        if strike_filter is not None:
+            filters += f" and {strike_filter}"
+        response = search.Definition(
+            view=search.Views.EQUITY_DERIVATIVE_QUOTES,
+            filter=filters,
+            order_by=order_by,
+            select=fields,
+            top=top,
+        ).get_data(session=self.session)
+        if not response.is_success or response.errors:
+            raise EndpointError(
+                message=f"LSEG option search failed for {underlying}: {response.errors}"
+            )
+
+        raw = response.data.raw
+        if not isinstance(raw, Mapping):
+            raise LsegSchemaError(f"Invalid option search response for {underlying}")
+        total = raw.get("Total")
+        hits = raw.get("Hits", [])
+        if (
+            not isinstance(total, int)
+            or not isinstance(hits, list)
+            or len(hits) != min(total, top)
+            or any(not isinstance(hit, dict) for hit in hits)
+        ):
+            raise LsegSchemaError(f"Incomplete option search response for {underlying}")
+        return total, cast(list[dict[str, object]], hits)
 
     def request_timeseries_fields(
         self,
@@ -420,6 +659,11 @@ class LsegDataProvider[T = pd.DataFrame]:
         )
         return self._adapter.shape_raw_data(table, index=("date", "asset"))
 
+    @log_method
+    def get_index_components(self, index_ric: str = "0#.SPX") -> list[str]:
+        result = self.request_reference_data(index_ric, "TR.RIC")
+        return [str(elem) for elem in result["Instrument"]]
+
 
 def to_snake_case(value: str) -> str:
     value = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
@@ -432,6 +676,18 @@ def normalize_field_name(field: str) -> str:
     """
 
     return to_snake_case(field.removeprefix("TR."))
+
+
+def extract_lseg_error_codes(errors: Sequence[object]) -> set[int | None]:
+    """
+    Read error codes from SDK error records, including partial-response tuples.
+    """
+
+    codes: set[int | None] = set()
+    for error in errors:
+        code = error[0] if isinstance(error, tuple) and error else getattr(error, "code", None)
+        codes.add(code if isinstance(code, int) else None)
+    return codes
 
 
 def parse_raw_table(raw_data: Mapping[str, Any]) -> dict[str, list[object]]:

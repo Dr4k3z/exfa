@@ -1,5 +1,85 @@
 # LSEG option data
 
+## Refresh the product catalog
+
+With an authenticated LSEG session and the [option schema](option_data_schema.sql)
+applied, refresh Apple and Nvidia in PostgreSQL from the repository root.
+
+```sh
+uv run data/jobs/get_products.py
+```
+
+Set `--rics` to replace the default list, for example
+`uv run data/jobs/get_products.py --rics MSFT.O AMZN.O`. The job keeps the full
+RIC in `underlying_ric` and uses its root as the product name, such as `AAPL`
+for `AAPL.O`. It refreshes the venue, asset category, and currency reported
+by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
+retain stored metadata when a field is missing from a fresh response.
+
+## Refresh the maturity catalog
+
+After applying the option schema and populating `lseg.products`, run:
+
+```sh
+uv run data/jobs/get_maturities.py
+uv run data/jobs/get_maturities.py --product AAPL
+```
+
+The job looks up the nearest distinct equity and index option expiries on or
+after today for each product's stored RIC. If a US exchange RIC returns no
+options, the search tries consolidated RICs, such as `AAPL.O` for `AAPL.OQ`
+or `ABBV.K` for `ABBV.N`. Use `--product` with an exact stored product name
+to limit the job to that product. The default limit is 12 maturities
+per product. Use `--max-maturities 6` to change it. Products without a stored RIC
+are logged and skipped. The job adds new product and expiry pairs to
+`lseg.maturities` and preserves existing maturity UUIDs on reruns.
+
+## Refresh the instrument catalog
+
+Apply the current [option schema](option_data_schema.sql), then run the
+instrument job after populating `lseg.maturities`.
+
+```sh
+uv run data/jobs/get_instruments.py
+uv run data/jobs/get_instruments.py --max-strikes 100
+uv run data/jobs/get_instruments.py --product AAPL --maturity-date 2026-12-18
+```
+
+Use `--product` with an exact stored product name and `--maturity-date` with
+an exact expiry in `YYYY-MM-DD` format. Either filter can be used on its own.
+
+By default the job loads all positive strike levels with a call or put quote
+for each stored maturity that has no instruments. When set, `--max-strikes`
+takes the lowest distinct strike levels per maturity and includes both sides wherever quoted. The job
+stores validated instruments in `lseg.instruments`. The `name` column holds
+the computed contract name, such as `AAPL 2026-12-18 250 C`. The job
+also stores the exercise type (`A` or `E`) and currency when available.
+Reruns skip a maturity as soon as it has at least one stored instrument.
+The job skips quotes for which LSEG cannot supply a supported exercise type.
+[LSEG listed-option contract reference](https://developers.lseg.com/en/api-catalog/refinitiv-data-platform/refinitiv-data-platform-apis/documentation/manuals-and-guides/ipa-financial-contracts/ipa-financial-contracts-option-contracts-eti)
+
+## Load daily option prices
+
+```sh
+uv run data/jobs/get_option_prices.py
+uv run data/jobs/get_option_prices.py --start-date 2026-12-01 --end-date 2026-12-08
+uv run data/jobs/get_option_prices.py --product AAPL --maturity-date 2026-12-18 --start-date 2026-12-08
+```
+
+Use `--product` with an exact stored product name and `--maturity-date` with
+an exact expiry. The filters can be used independently and apply to the
+instruments selected for pricing. The pricing dates determine which closes
+to download.
+
+The job resolves LSEG RICs using the stored underlying RIC, maturity date,
+strike, and option side. If multiple eligible RICs match an instrument, it
+chooses the first alphabetically. It writes daily closes to
+`lseg.ref_prices.ref_price`, keyed by date and instrument ID. The default date
+is the previous weekday. Use `--batch-size` to adjust the default of 25 RICs per
+request. Reruns retain stored values when a fresh response has gaps.
+
+## Download option data
+
 Run the end-of-day download from the repository root with an authenticated
 LSEG Data Library session. The job uses ExFa's usual `LSEG_APP_KEY`,
 `LSEG_SESSION_NAME`, and `LSEG_CONFIG_NAME` settings. For a desktop session,
@@ -10,6 +90,16 @@ uv run data/jobs/get_option_data.py --output data/lseg/options/2026-12-08 \
   --start-date 2026-12-08 --end-date 2026-12-08
 ```
 
+To write to PostgreSQL, apply [the option schema](option_data_schema.sql) in
+the target database and select `--postgres` in place of `--output`. The schema
+can also be applied to a database with the existing product, maturity, and
+instrument tables. The job uses the usual `POSTGRES_DATABASE`, `POSTGRES_USER`,
+and `POSTGRES_PASSWORD` settings.
+
+```sh
+uv run data/jobs/get_option_data.py --postgres --start-date 2026-12-08 --end-date 2026-12-08
+```
+
 By default the job requests the previous weekday for Apple, the S&P 500, SAP,
 and the EURO STOXX 50. Use `--product apple`, `--product sp500`,
 `--product sap`, or `--product euro_stoxx50` to select specific products.
@@ -17,25 +107,35 @@ Repeat the argument to select several. Use `--expiry-through YYYY-MM-DD`
 to limit discovery to nearer expiries and `--batch-size` to tune how many
 option RICs each pricing request includes. The default batch size is 25.
 
-The job writes six Parquet files into a new local directory.
+The Parquet destination publishes six files together in a new directory.
+The PostgreSQL destination writes products, maturities, instruments, and
+option closes in one transaction. Repeating a download keeps catalog IDs and
+updates closes for instruments with matching LSEG RICs.
 
-| File | Keys and values |
-| --- | --- |
-| `products.parquet` | `product_uuid`, underlying RIC, market, asset type, and underlying currency |
-| `maturities.parquet` | `maturity_uuid`, `product_uuid`, and expiry date |
-| `strikes.parquet` | `strike_uuid`, `maturity_uuid`, and decimal strike |
-| `contracts.parquet` | `contract_uuid`, `strike_uuid`, option RIC, call or put, and LSEG currency and contract type when available |
-| `underlying_prices.parquet` | Trading date and `product_uuid`, with the underlying close |
-| `option_prices.parquet` | Trading date and `contract_uuid`, with option close, bid, ask, settlement, and implied volatility |
+| Parquet file | PostgreSQL table | Keys and values |
+| --- | --- | --- |
+| `products.parquet` | `products` | `product_id`, product name (the RIC root), full underlying RIC, and underlying market, asset type, and currency |
+| `maturities.parquet` | `maturities` | `maturity_id`, `product_id`, and `maturity_date` |
+| `instruments.parquet` | `instruments` | `instrument_id`, `maturity_id`, computed contract name, decimal strike, option type, exercise type, and currency |
+| `contracts.parquet` | | Per-RIC quote metadata in Parquet |
+| `underlying_prices.parquet` | | Trading date and `product_id`, with the underlying close in Parquet |
+| `option_prices.parquet` | `ref_prices` | PostgreSQL stores the close by date and instrument ID. Parquet stores per-RIC closes and supplemental fields. |
 
-UUIDs are stable across runs. Keep each run in a new output directory. When
-combining overlapping runs, use the UUIDs and the daily observation keys
-above. The underlying close uses `TR.PRICECLOSE`. Option close, bid, and ask
+An instrument can have multiple LSEG RICs, each with its own quote series.
+Parquet UUIDs are stable across runs with the same product names. Older
+exports used the full RIC as the name and can have different catalog UUIDs.
+When combining Parquet runs, use the
+catalog and observation keys above. Earlier exports with `strikes.parquet`
+use a different contract layout.
+
+The underlying close uses `TR.PRICECLOSE`. Option close, bid, and ask
 use `TR.CLOSEPRICE`, `TR.BIDPRICE`, and
 `TR.ASKPRICE`. Settlement uses `TR.SETTLEMENTPRICE`. The two volatility
 columns preserve LSEG's reported values from `TR.IMPLIEDVOLATILITY` and
-`TR.EXCHANGEPROVIDEDIMPLIEDVOLATILITY` respectively. Missing values are null.
-The job logs failed supplemental field requests.
+`TR.EXCHANGEPROVIDEDIMPLIEDVOLATILITY` respectively. The job reports batch
+progress and retries LSEG error 416 with smaller groups of contracts. Missing
+fields are null on days with an observation. Contracts with no observations
+remain in the catalog. The job logs failed supplemental field requests.
 
 The date range applies to pricing. Contract discovery uses the LSEG Search
 index visible at run time, filtered to expiries on or after the first pricing
@@ -43,5 +143,6 @@ date. Coverage of expired or delisted contracts depends on that index and the
 account's entitlements. Reconstructing a complete historical chain requires a
 historical instrument source such as LSEG Tick History.
 
-The catalog includes contracts that LSEG identifies as calls or puts. The job
-reports entries without either side, including complex FLEX combinations.
+The catalog includes calls and puts with positive strikes. The job reports
+zero strikes and entries without a call or put side, including complex FLEX
+combinations.

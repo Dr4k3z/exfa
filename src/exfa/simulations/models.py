@@ -116,11 +116,11 @@ class FactorModel:
 
     @property
     def num_assets(self) -> int:
-        return self._B.shape[0]
+        return int(self._B.shape[0])
 
     @property
     def num_factors(self) -> int:
-        return self._B.shape[1]
+        return int(self._B.shape[1])
 
     @property
     def mean(self) -> np.ndarray:
