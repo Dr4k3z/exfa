@@ -14,10 +14,20 @@ class PostgresTable:
         return f"{self.schema}.{self.base}"
 
 
+Products_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="products")
+Maturities_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="maturities")
+Instruments_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="instruments"
+)
+OptionReferencePrices_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="ref_prices"
+)
+RefPrices_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="ref_underlying_prices"
+)
 EquityClassification_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_classification"
 )
-RefPrices_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="ref_prices")
 ValueFundamentals_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="value_fundamentals"
 )

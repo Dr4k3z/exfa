@@ -5,17 +5,30 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date as Date
 from decimal import Decimal, InvalidOperation
-from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import NAMESPACE_URL, uuid5
+from uuid import UUID
 
 import polars as pl
-from lseg.data.errors import EndpointError
 
-from exfa import LsegDataProvider, PolarsAdapter
+from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
+from exfa.config import tables_registry
+from exfa.data_model.instruments import Instrument
+from exfa.data_model.maturities import Maturity
+from exfa.data_model.products import Product
+from exfa.data_model.utils import format_strike
 from exfa.provider import LsegSchemaError
 from exfa.provider.lseg_provider import parse_date
+from exfa.provider.option_quotes import (
+    OPTION_CLOSE_FIELDS,
+    OPTION_PRICE_SCHEMA,
+    enrich_option_exercise_styles,
+    parse_listed_instrument,
+    pull_option_prices,
+    reconcile_catalog_ids,
+    write_option_reference_prices,
+    write_option_table,
+)
 from exfa.utils import get_last_business_date, logger
 
 
@@ -33,45 +46,31 @@ PILOT_PRODUCTS = {
     "sap": OptionProduct("SAPG.DE", "EU", "equity", "EUR"),
     "euro_stoxx50": OptionProduct(".STOXX50E", "EU", "index", "EUR"),
 }
-OPTION_PRICE_FIELDS = {"TR.CLOSEPRICE": "close", "TR.BIDPRICE": "bid", "TR.ASKPRICE": "ask"}
-OPTION_SUPPLEMENTAL_FIELDS = {
-    "TR.SETTLEMENTPRICE": "settlement",
-    "TR.IMPLIEDVOLATILITY": "implied_volatility",
-    "TR.EXCHANGEPROVIDEDIMPLIEDVOLATILITY": "exchange_implied_volatility",
-}
 PRODUCT_SCHEMA = {
-    "product_uuid": pl.String,
+    "product_id": pl.String,
+    "name": pl.String,
     "underlying_ric": pl.String,
     "market": pl.String,
     "asset_type": pl.String,
     "underlying_currency": pl.String,
 }
-MATURITY_SCHEMA = {"maturity_uuid": pl.String, "product_uuid": pl.String, "expiry": pl.Date}
-STRIKE_SCHEMA = {
-    "strike_uuid": pl.String,
-    "maturity_uuid": pl.String,
+MATURITY_SCHEMA = {"maturity_id": pl.String, "product_id": pl.String, "maturity_date": pl.Date}
+INSTRUMENT_SCHEMA = {
+    "instrument_id": pl.String,
+    "maturity_id": pl.String,
+    "name": pl.String,
     "strike": pl.Decimal(38, 12),
+    "option_type": pl.String,
+    "exercise_type": pl.String,
+    "currency": pl.String,
+    "instrument_name": pl.String,
 }
 CONTRACT_SCHEMA = {
-    "contract_uuid": pl.String,
-    "strike_uuid": pl.String,
+    "instrument_id": pl.String,
     "ric": pl.String,
-    "side": pl.String,
     "currency": pl.String,
     "contract_type": pl.String,
 }
-OPTION_PRICE_SCHEMA = {
-    "date": pl.Date,
-    "contract_uuid": pl.String,
-    **{
-        name: pl.Float64
-        for name in (*OPTION_PRICE_FIELDS.values(), *OPTION_SUPPLEMENTAL_FIELDS.values())
-    },
-}
-
-
-def compute_option_uuid(kind: str, *parts: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"urn:exfa:lseg:options:{kind}:" + "/".join(parts)))
 
 
 def parse_strike(value: object) -> Decimal:
@@ -89,9 +88,7 @@ def parse_strike(value: object) -> Decimal:
         return Decimal(0)
     if strike.adjusted() >= 26 or strike.adjusted() < -12:
         raise LsegSchemaError(f"Option strike exceeds Parquet decimal precision: {value!r}")
-    canonical = format(strike, "f")
-    if "." in canonical:
-        canonical = canonical.rstrip("0").rstrip(".")
+    canonical = format_strike(strike)
     if len(canonical.partition(".")[2]) > 12:
         raise LsegSchemaError(f"Option strike exceeds Parquet decimal precision: {value!r}")
     return Decimal(canonical)
@@ -102,31 +99,34 @@ def build_option_catalog(
     hits: dict[str, list[dict[str, object]]],
 ) -> dict[str, pl.DataFrame]:
     """
-    Build the product, maturity, strike, and contract tables with stable UUIDs.
+    Build the domain catalog and retain each separately quoted LSEG contract.
     """
 
     product_rows = []
-    maturity_rows: dict[str, dict[str, object]] = {}
-    strike_rows: dict[str, dict[str, object]] = {}
+    maturities: dict[tuple[UUID, Date], Maturity] = {}
+    instruments: dict[UUID, tuple[str, Instrument]] = {}
     contracts_by_ric: dict[str, dict[str, object]] = {}
-    for product in products:
-        underlying = product.underlying_ric
-        product_uuid = compute_option_uuid("product", underlying)
+    for selection in products:
+        underlying = selection.underlying_ric
+        product = Product.from_underlying_ric(underlying)
         product_rows.append(
             {
-                "product_uuid": product_uuid,
+                "product_id": str(product.product_id),
+                "name": product.name,
                 "underlying_ric": underlying,
-                "market": product.market,
-                "asset_type": product.asset_type,
-                "underlying_currency": product.underlying_currency,
+                "market": selection.market,
+                "asset_type": selection.asset_type,
+                "underlying_currency": selection.underlying_currency,
             }
         )
-        excluded = 0
+        excluded_sides = 0
+        excluded_strikes = 0
+        excluded_styles = 0
         for hit in hits[underlying]:
             side = str(hit.get("CallPutOption")).strip().lower()
             side = {"c": "call", "p": "put"}.get(side, side)
             if side not in {"call", "put"}:
-                excluded += 1
+                excluded_sides += 1
                 continue
             ric = hit.get("RIC")
             expiry_time = parse_date(hit.get("ExpiryDate"))
@@ -134,23 +134,22 @@ def build_option_catalog(
                 raise LsegSchemaError(f"Invalid option contract for {underlying}: {hit!r}")
             expiry = expiry_time.date()
             strike = parse_strike(hit.get("StrikePrice"))
-            maturity_uuid = compute_option_uuid("maturity", product_uuid, expiry.isoformat())
-            strike_uuid = compute_option_uuid("strike", maturity_uuid, format(strike, "f"))
-            maturity_rows[maturity_uuid] = {
-                "maturity_uuid": maturity_uuid,
-                "product_uuid": product_uuid,
-                "expiry": expiry,
-            }
-            strike_rows[strike_uuid] = {
-                "strike_uuid": strike_uuid,
-                "maturity_uuid": maturity_uuid,
-                "strike": strike,
-            }
+            if not strike:
+                excluded_strikes += 1
+                continue
+            key = product.product_id, expiry
+            if key not in maturities:
+                maturities[key] = Maturity(product=product, maturity_date=expiry)
+            instrument = parse_listed_instrument(maturities[key], hit)
+            if instrument is None:
+                excluded_styles += 1
+                continue
+            existing = instruments.get(instrument.instrument_id)
+            if existing is None or ric < existing[0]:
+                instruments[instrument.instrument_id] = (ric, instrument)
             contract = {
-                "contract_uuid": compute_option_uuid("contract", strike_uuid, side, ric),
-                "strike_uuid": strike_uuid,
+                "instrument_id": str(instrument.instrument_id),
                 "ric": ric,
-                "side": side,
                 "currency": hit.get("Currency"),
                 "contract_type": hit.get("ContractType"),
             }
@@ -158,89 +157,52 @@ def build_option_catalog(
                 raise LsegSchemaError(
                     f"LSEG returned conflicting option definitions for {ric}"
                 )
-        if excluded:
+        if excluded_sides:
             logger.info(
-                f"Excluded {excluded:,} contracts without a call/put side for {underlying}"
+                f"Excluded {excluded_sides:,} contracts without a call/put side for {underlying}"
             )
-        if excluded == len(hits[underlying]):
-            logger.warning(f"LSEG Search returned no call or put contracts for {underlying}")
+        if excluded_strikes:
+            logger.info(
+                f"Excluded {excluded_strikes:,} zero-strike contracts for {underlying}"
+            )
+        if excluded_styles:
+            logger.warning(
+                f"Skipped {excluded_styles:,} contracts without a supported exercise type for {underlying}"
+            )
+        if excluded_sides + excluded_strikes + excluded_styles == len(hits[underlying]):
+            logger.warning(
+                f"LSEG Search returned no eligible option contracts for {underlying}"
+            )
 
     return {
         "products": pl.DataFrame(product_rows, schema=PRODUCT_SCHEMA),
-        "maturities": pl.DataFrame(list(maturity_rows.values()), schema=MATURITY_SCHEMA),
-        "strikes": pl.DataFrame(list(strike_rows.values()), schema=STRIKE_SCHEMA),
+        "maturities": pl.DataFrame(
+            [
+                (str(maturity.maturity_id), str(maturity.product_id), maturity.maturity_date)
+                for maturity in maturities.values()
+            ],
+            schema=MATURITY_SCHEMA,
+            orient="row",
+        ),
+        "instruments": pl.DataFrame(
+            [
+                (
+                    str(instrument.instrument_id),
+                    str(instrument.maturity_id),
+                    instrument.instrument_name,
+                    instrument.strike,
+                    instrument.option_type,
+                    instrument.exercise_type,
+                    instrument.currency,
+                    instrument.instrument_name,
+                )
+                for _, instrument in instruments.values()
+            ],
+            schema=INSTRUMENT_SCHEMA,
+            orient="row",
+        ),
         "contracts": pl.DataFrame(list(contracts_by_ric.values()), schema=CONTRACT_SCHEMA),
     }
-
-
-def pull_option_prices(
-    provider: LsegDataProvider[pl.DataFrame],
-    contracts: pl.DataFrame,
-    start_date: Date,
-    end_date: Date,
-    batch_size: int,
-) -> pl.DataFrame:
-    """
-    Pull daily option prices and available supplemental fields for discovered RICs.
-    """
-
-    batches: list[pl.DataFrame] = []
-    adapter = PolarsAdapter()
-    for batch in batched(contracts["ric"].to_list(), batch_size, strict=False):
-        data = provider.request_timeseries_fields(
-            batch, OPTION_PRICE_FIELDS, start_date, end_date
-        )
-        prices = adapter.shape_raw_data(data, index=("date", "asset"))
-        for field, column in OPTION_SUPPLEMENTAL_FIELDS.items():
-            try:
-                data = provider.request_timeseries_fields(
-                    batch, {field: column}, start_date, end_date
-                )
-            except (EndpointError, LsegSchemaError) as error:
-                logger.warning(
-                    f"LSEG {field} request failed for {len(batch)} RICs starting at "
-                    f"{batch[0]}: {error}"
-                )
-                prices = prices.with_columns(pl.lit(None, dtype=pl.Float64).alias(column))
-            else:
-                supplemental = adapter.shape_raw_data(data, index=("date", "asset"))
-                prices = prices.join(
-                    supplemental,
-                    on=["date", "asset"],
-                    how="full",
-                    coalesce=True,
-                    validate="1:1",
-                )
-        batches.append(
-            prices.cast(
-                {
-                    column: pl.Float64
-                    for column in OPTION_PRICE_SCHEMA
-                    if column not in {"date", "contract_uuid"}
-                }
-            )
-        )
-
-    if not batches:
-        return pl.DataFrame(schema=OPTION_PRICE_SCHEMA)
-    prices = pl.concat(batches).with_columns(pl.col("date").cast(pl.Date))
-    joined = prices.join(
-        contracts.select("ric", "contract_uuid", "expiry"),
-        left_on="asset",
-        right_on="ric",
-        how="left",
-        validate="m:1",
-    )
-    if joined["contract_uuid"].null_count():
-        raise LsegSchemaError("LSEG returned prices for RICs outside the option catalog")
-    observations = joined.filter(
-        pl.col("date").is_between(start_date, end_date) & (pl.col("date") <= pl.col("expiry"))
-    ).select(*OPTION_PRICE_SCHEMA)
-    if observations.select("date", "contract_uuid").is_duplicated().any():
-        raise LsegSchemaError(
-            "LSEG returned multiple daily observations for an option contract"
-        )
-    return observations.sort("date", "contract_uuid")
 
 
 def pull_option_data(
@@ -250,6 +212,8 @@ def pull_option_data(
     end_date: Date,
     last_expiry: Date | None,
     batch_size: int,
+    *,
+    postgres_output: bool = False,
 ) -> dict[str, pl.DataFrame]:
     """
     Collect a catalog and its daily underlying and option observations.
@@ -257,11 +221,53 @@ def pull_option_data(
 
     underlyings = [product.underlying_ric for product in products]
     hits = provider.request_option_contracts(underlyings, start_date, last_expiry)
+    hits = {ric: enrich_option_exercise_styles(provider, rows) for ric, rows in hits.items()}
     tables = build_option_catalog(products, hits)
     logger.info(
         f"Downloading daily prices for {len(products):,} underlyings and "
         f"{tables['contracts'].height:,} option contracts"
     )
+    if not postgres_output:
+        tables["underlying_prices"] = pull_underlying_prices(
+            provider, underlyings, tables["products"], start_date, end_date
+        )
+    contracts = (
+        tables["contracts"]
+        .join(
+            tables["instruments"].select("instrument_id", "maturity_id"),
+            on="instrument_id",
+            validate="m:1",
+        )
+        .join(
+            tables["maturities"].select("maturity_id", "maturity_date"),
+            on="maturity_id",
+            validate="m:1",
+        )
+    )
+    if postgres_output:
+        tables["option_prices"] = pull_option_prices(
+            provider,
+            contracts,
+            start_date,
+            end_date,
+            batch_size,
+            price_fields=OPTION_CLOSE_FIELDS,
+            supplemental_fields={},
+        )
+    else:
+        tables["option_prices"] = pull_option_prices(
+            provider, contracts, start_date, end_date, batch_size
+        ).select(*OPTION_PRICE_SCHEMA)
+    return tables
+
+
+def pull_underlying_prices(
+    provider: LsegDataProvider[pl.DataFrame],
+    underlyings: Sequence[str],
+    products: pl.DataFrame,
+    start_date: Date,
+    end_date: Date,
+) -> pl.DataFrame:
     data = provider.request_timeseries_fields(
         underlyings, {"TR.PRICECLOSE": "close"}, start_date, end_date
     )
@@ -271,36 +277,19 @@ def pull_option_data(
         .with_columns(pl.col("date").cast(pl.Date), pl.col("close").cast(pl.Float64))
         .filter(pl.col("date").is_between(start_date, end_date))
     )
-    tables["underlying_prices"] = underlying_prices.join(
-        tables["products"].select("underlying_ric", "product_uuid"),
+    underlying = underlying_prices.join(
+        products.select("underlying_ric", "product_id"),
         left_on="asset",
         right_on="underlying_ric",
         how="left",
         validate="m:1",
-    ).select("date", "product_uuid", "close")
-    underlying = tables["underlying_prices"]
+    ).select("date", "product_id", "close")
     if (
-        underlying["product_uuid"].null_count()
-        or underlying.select("date", "product_uuid").is_duplicated().any()
+        underlying["product_id"].null_count()
+        or underlying.select("date", "product_id").is_duplicated().any()
     ):
         raise LsegSchemaError("Unexpected RICs or duplicate dates in underlying prices")
-    contracts = (
-        tables["contracts"]
-        .join(
-            tables["strikes"].select("strike_uuid", "maturity_uuid"),
-            on="strike_uuid",
-            validate="m:1",
-        )
-        .join(
-            tables["maturities"].select("maturity_uuid", "expiry"),
-            on="maturity_uuid",
-            validate="m:1",
-        )
-    )
-    tables["option_prices"] = pull_option_prices(
-        provider, contracts, start_date, end_date, batch_size
-    )
-    return tables
+    return underlying
 
 
 def save_option_data(tables: dict[str, pl.DataFrame], output: Path) -> None:
@@ -319,11 +308,92 @@ def save_option_data(tables: dict[str, pl.DataFrame], output: Path) -> None:
         staging.rename(output)
 
 
+def save_option_data_to_postgres(
+    postgres: PostgresProvider[pl.DataFrame], tables: dict[str, pl.DataFrame]
+) -> None:
+    """
+    Publish the catalog and observations in one transaction.
+    """
+
+    with postgres.connection.transaction():
+        products = tables["products"]
+        write_option_table(
+            postgres,
+            tables_registry.Products_Table,
+            products.drop("market"),
+            ("underlying_ric",),
+            immutable_columns=("product_id", "asset_type", "underlying_currency"),
+        )
+        stored_products = postgres.get_products(
+            postgres.find_products(products["name"].to_list())
+        )
+        product_ids = reconcile_catalog_ids(products, stored_products, "product_id", ("name",))
+
+        maturities = tables["maturities"].with_columns(
+            pl.col("product_id").replace(product_ids)
+        )
+        maturity_keys = ("product_id", "maturity_date")
+        write_option_table(
+            postgres,
+            tables_registry.Maturities_Table,
+            maturities,
+            maturity_keys,
+            immutable_columns=("maturity_id",),
+        )
+        stored_maturities = postgres.get_maturities(
+            postgres.find_maturities([UUID(value) for value in product_ids.values()])
+        )
+        maturity_ids = reconcile_catalog_ids(
+            maturities, stored_maturities, "maturity_id", maturity_keys
+        )
+
+        instruments = tables["instruments"].with_columns(
+            pl.col("maturity_id").replace(maturity_ids)
+        )
+        write_option_table(
+            postgres,
+            tables_registry.Instruments_Table,
+            instruments.drop("instrument_name"),
+            ("maturity_id", "strike", "option_type"),
+            immutable_columns=("instrument_id", "exercise_type", "currency"),
+        )
+        stored_instruments = postgres.get_instruments(
+            maturity_ids=[UUID(value) for value in maturity_ids.values()]
+        )
+        instrument_ids = reconcile_catalog_ids(
+            instruments,
+            stored_instruments,
+            "instrument_id",
+            ("maturity_id", "instrument_name"),
+        )
+
+        selected_rics = (
+            tables["contracts"]
+            .group_by("instrument_id")
+            .agg(pl.col("ric").min())
+            .with_columns(pl.col("instrument_id").replace_strict(instrument_ids))
+        )
+        prices = (
+            tables["option_prices"]
+            .with_columns(pl.col("instrument_id").replace_strict(instrument_ids))
+            .join(selected_rics, on=("instrument_id", "ric"), how="semi")
+        )
+        write_option_reference_prices(postgres, prices)
+
+    logger.info("Saved the option catalog and daily observations to PostgreSQL")
+
+
 def main() -> None:
     parser = ArgumentParser(
-        description="Download daily LSEG option data to local Parquet files."
+        description="Download daily LSEG option data to PostgreSQL or local Parquet files."
     )
-    parser.add_argument("--output", required=True, type=Path, help="New dataset directory")
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument(
+        "--output", type=Path, help="Write Parquet files in a new directory"
+    )
+    destination.add_argument(
+        "--postgres", action="store_true", help="Write to configured PostgreSQL"
+    )
     parser.add_argument(
         "--product", action="append", choices=PILOT_PRODUCTS, help="Repeat to select products"
     )
@@ -342,17 +412,27 @@ def main() -> None:
         parser.error("End date and expiry cutoff must be on or after start date.")
     if args.batch_size < 1:
         parser.error("--batch-size must be positive.")
-    if args.output.exists():
+    if args.output is not None and args.output.exists():
         parser.error("--output must be a new directory.")
 
     products = [PILOT_PRODUCTS[key] for key in dict.fromkeys(args.product or PILOT_PRODUCTS)]
     with LsegDataProvider(adapter=PolarsAdapter()) as provider:
         tables = pull_option_data(
-            provider, products, start, end, args.expiry_through, args.batch_size
+            provider,
+            products,
+            start,
+            end,
+            args.expiry_through,
+            args.batch_size,
+            postgres_output=args.postgres,
         )
-    save_option_data(tables, args.output)
-    for name, table in tables.items():
-        logger.info(f"Saved {table.height:,} rows to {args.output / (name + '.parquet')}")
+    if args.postgres:
+        with PostgresProvider(adapter=PolarsAdapter()) as postgres:
+            save_option_data_to_postgres(postgres, tables)
+    else:
+        save_option_data(tables, args.output)
+        for name, table in tables.items():
+            logger.info(f"Saved {table.height:,} rows to {args.output / (name + '.parquet')}")
 
 
 if __name__ == "__main__":

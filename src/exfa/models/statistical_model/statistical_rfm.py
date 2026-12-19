@@ -24,7 +24,9 @@ class StatisticalFactorModel(RiskFactorModel):
             if num_factors < 1:
                 raise ValueError("num_factors must be a positive integer")
             if systematic_estimator is not None or residual_estimator is not None:
-                raise ValueError("num_factors selects PPCA and cannot be combined with estimators")
+                raise ValueError(
+                    "num_factors selects PPCA and cannot be combined with estimators"
+                )
 
         self._num_factors = num_factors
         self._systematic_estimator = systematic_estimator
@@ -54,7 +56,11 @@ class StatisticalFactorModel(RiskFactorModel):
     @fitted_property
     def residual_covariance(self) -> np.ndarray:
         residual = self._residual_estimate
-        return residual if isinstance(residual, np.ndarray) else residual * np.eye(self.num_assets)
+        return (
+            residual
+            if isinstance(residual, np.ndarray)
+            else residual * np.eye(self.num_assets)
+        )
 
     @fitted_property
     @override
@@ -82,9 +88,9 @@ class StatisticalFactorModel(RiskFactorModel):
             loadings = estimator.loadings
             matrix = estimator.residual_covariance
             diagonal = matrix.diagonal()
-            if np.all(diagonal == diagonal[0]) and np.count_nonzero(matrix) == np.count_nonzero(
-                diagonal
-            ):
+            if np.all(diagonal == diagonal[0]) and np.count_nonzero(
+                matrix
+            ) == np.count_nonzero(diagonal):
                 residual = float(diagonal[0])
             else:
                 residual = matrix
