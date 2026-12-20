@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from psycopg import sql
+
 from .enums import Database, Schema
 
 
@@ -12,6 +14,10 @@ class PostgresTable:
     @property
     def qualified_name(self) -> str:
         return f"{self.schema}.{self.base}"
+
+    @property
+    def identifier(self) -> sql.Identifier:
+        return sql.Identifier(self.schema, self.base)
 
 
 Products_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="products")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import final, override
 from uuid import UUID
 
 from pydantic import (
@@ -19,6 +20,7 @@ from .utils import (
 )
 
 
+@final
 class Instrument(DataModel):
     maturity: Maturity
     strike: Strike
@@ -51,4 +53,17 @@ class Instrument(DataModel):
             f"{self.maturity.maturity_date.isoformat()} "
             f"{format_strike(self.strike)} "
             f"{self.option_type}"
+        )
+
+    @classmethod
+    @override
+    def database_fields(cls) -> tuple[str, ...]:
+        return (
+            "instrument_id",
+            "maturity_id",
+            "strike",
+            "option_type",
+            "name",
+            "exercise_type",
+            "currency",
         )

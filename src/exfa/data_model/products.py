@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, override
+from typing import Annotated, final, override
 from uuid import UUID
 
 from pydantic import Field, StringConstraints
@@ -24,6 +24,7 @@ type MetadataLabel = Annotated[
 ]
 
 
+@final
 class Product(DataModel):
     name: ProductName
     product_id: UUID = Field(
@@ -44,6 +45,11 @@ class Product(DataModel):
         active_ric = underlying_ric.partition("^")[0]
         root, _, _ = active_ric.rpartition(".")
         return cls(name=root or active_ric, underlying_ric=underlying_ric)
+
+    @classmethod
+    @override
+    def database_fields(cls) -> tuple[str, ...]:
+        return tuple(cls.model_fields)
 
     @override
     def __str__(self) -> str:

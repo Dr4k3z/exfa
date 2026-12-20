@@ -1,4 +1,5 @@
 from datetime import date as Date
+from typing import final, override
 from uuid import UUID
 
 from pydantic import Field
@@ -7,6 +8,7 @@ from .products import Product
 from .utils import DataModel, compute_option_uuid
 
 
+@final
 class Maturity(DataModel):
     product: Product
     maturity_date: Date
@@ -20,3 +22,8 @@ class Maturity(DataModel):
     @property
     def product_id(self) -> UUID:
         return self.product.product_id
+
+    @classmethod
+    @override
+    def database_fields(cls) -> tuple[str, ...]:
+        return ("maturity_id", "product_id", "maturity_date")

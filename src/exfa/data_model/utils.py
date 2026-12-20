@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -28,8 +29,15 @@ def format_strike(strike: Decimal) -> str:
     return canonical.rstrip("0").rstrip(".") if "." in canonical else canonical
 
 
-class DataModel(BaseModel):
+class DataModel(BaseModel, ABC):
     model_config = ConfigDict(
         frozen=True,
         extra="forbid",
     )
+
+    @classmethod
+    @abstractmethod
+    def database_fields(cls) -> tuple[str, ...]: ...
+
+    def to_db_row(self) -> dict[str, object]:
+        return {name: getattr(self, name) for name in self.database_fields()}

@@ -158,7 +158,7 @@ def main() -> None:
                 min_maturity_date=args.maturity_date,
                 max_maturity_date=args.maturity_date,
             )
-        maturity_rows = postgres.get_maturities(maturity_ids, without_instruments=True)
+        maturity_rows = postgres.get_maturities(maturity_ids)
         if maturity_rows.is_empty():
             logger.info("No matching maturities need instruments")
             return
