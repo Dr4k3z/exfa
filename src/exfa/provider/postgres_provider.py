@@ -245,14 +245,20 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
+        keys = (
+            (conflict_columns,)
+            if isinstance(conflict_columns, str)
+            else tuple(conflict_columns)
+        )
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
+            {immutable_columns}
+            if isinstance(immutable_columns, str)
+            else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -301,7 +307,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
+                    query += sql.SQL(" DO UPDATE SET {}").format(
+                        sql.SQL(", ").join(assignments)
+                    )
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -338,7 +346,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
+            query = query.format(
+                *(sql.Identifier(table.schema, table.base) for table in tables)
+            )
 
         connection = self.connection
 
@@ -417,7 +427,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
             ORDER BY asset
         """
-        return self.read_query(query, params, tables=(tables_registry.EquityClassification_Table,))
+        return self.read_query(
+            query, params, tables=(tables_registry.EquityClassification_Table,)
+        )
 
     @log_method
     def get_value_fundamentals(
@@ -512,7 +524,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             WHERE (%(ids)s::uuid[] IS NULL OR product_id = ANY(%(ids)s::uuid[]))
             ORDER BY name
             """
-        ).format(self.build_projection(Product, columns), sql.Identifier(table.schema, table.base))
+        ).format(
+            self.build_projection(Product, columns), sql.Identifier(table.schema, table.base)
+        )
         return self.read_query(query, {"ids": normalize_catalog_ids(product_ids)})
 
     @log_method
@@ -531,7 +545,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
+            raise ValueError(
+                "Minimum maturity date must be on or before maximum maturity date"
+            )
         query = """
             SELECT maturity_id FROM {}
             WHERE (%(ids)s::uuid[] IS NULL OR product_id = ANY(%(ids)s))
@@ -578,7 +594,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         )
 
     @log_method
-    def find_instruments(self, instrument_names: str | Sequence[str] | None = None) -> list[UUID]:
+    def find_instruments(
+        self, instrument_names: str | Sequence[str] | None = None
+    ) -> list[UUID]:
         """
         Find instrument IDs by exact canonical contract name.
         """

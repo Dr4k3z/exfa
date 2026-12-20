@@ -3,7 +3,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import partial
-from functools import partial
 from typing import Self, override
 
 import numpy as np
@@ -27,7 +26,9 @@ class ResidualEstimator(ABC):
     def __init__(self, returns: ArrayLike, significance_level: float = 0.95) -> None:
         values = np.asarray(returns)
         if values.ndim != 2 or values.shape[0] == 0 or values.shape[1] < 2:
-            raise ValueError("returns must have shape (assets, times), with at least two times")
+            raise ValueError(
+                "returns must have shape (assets, times), with at least two times"
+            )
         if np.iscomplexobj(values):
             raise ValueError("returns must be real")
 
@@ -86,24 +87,10 @@ class ResidualEstimator(ABC):
                 SystematicEstimator, significance_level=self._significance_level
             )
 
-    def fit(
-        self,
-        *,
-        systematic_estimator: SystematicEstimatorFactory | None = None,
-        center: bool = True,
-    ) -> Self:
-        """
-        Fit the residual covariance and use the selected systematic estimator for each fit.
-        """
-
-        returns = center_returns(self._returns) if center else self._returns
-        if systematic_estimator is None:
-            systematic_estimator = partial(
-                SystematicEstimator, significance_level=self._significance_level
-            )
-
         residual_covariance = self._estimate_residual_covariance(returns, systematic_estimator)
-        loadings = self._fit_systematic_loadings(returns, residual_covariance, systematic_estimator)
+        loadings = self._fit_systematic_loadings(
+            returns, residual_covariance, systematic_estimator
+        )
         self._loadings = loadings
         self._residual_covariance = residual_covariance
         return self
@@ -141,7 +128,9 @@ class ResidualEstimator(ABC):
             or loadings.shape[0] != self.num_assets
             or not np.isfinite(loadings).all()
         ):
-            raise ValueError("systematic estimators must return finite (assets, factors) loadings")
+            raise ValueError(
+                "systematic estimators must return finite (assets, factors) loadings"
+            )
         if eigenvectors is None:
             return scales * loadings
         return eigenvectors @ (scales * (eigenvectors.T @ loadings))
