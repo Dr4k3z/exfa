@@ -6,6 +6,19 @@ import numpy as np
 from .wls import ConstrainedWLS, LinearConstraint
 
 
+def are_valid_factor_indices(indices: Sequence[object], num_factors: int) -> bool:
+    """
+    Check that each index is an integer in range.
+    """
+
+    return all(
+        not isinstance(index, bool)
+        and isinstance(index, (int, np.integer))
+        and 0 <= index < num_factors
+        for index in indices
+    )
+
+
 class RegressionFitError(ValueError):
     """
     A cross-section has insufficient usable observations.
@@ -28,7 +41,7 @@ class CrossSectionalRegressionResult:
 
     @property
     def n_obs(self) -> int:
-        return self.loadings.shape[0] - len(self.dropped_assets)
+        return int(self.loadings.shape[0]) - len(self.dropped_assets)
 
 
 class CrossSectionalRegression:
@@ -58,13 +71,7 @@ class CrossSectionalRegression:
             indices = tuple(group)
             if not indices or len(set(indices)) != len(indices):
                 raise ValueError("Categorical groups must contain distinct factor indices")
-            if any(
-                isinstance(i, bool)
-                or not isinstance(i, (int, np.integer))
-                or i < 0
-                or i >= num_factors
-                for i in indices
-            ):
+            if not are_valid_factor_indices(indices, num_factors):
                 raise ValueError("Categorical group index is out of bounds")
             row = np.zeros(num_factors)
             row[list(indices)] = 1.0

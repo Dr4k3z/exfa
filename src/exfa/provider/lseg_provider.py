@@ -222,7 +222,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                     or len(hits) != min(total, window_limit)
                     or any(not isinstance(hit, dict) for hit in hits)
                 ):
-                    raise LsegSchemaError(f"Incomplete option search response for {underlying}")
+                    raise LsegSchemaError(
+                        f"Incomplete option search response for {underlying}"
+                    )
                 if total <= window_limit:
                     contracts.extend(hits)
                     continue
@@ -233,9 +235,7 @@ class LsegDataProvider[T = pd.DataFrame]:
                         f"Option search exceeds {window_limit:,} hits for {underlying} on {lower}"
                     )
                 midpoint = parse_date(hits[len(hits) // 2].get("ExpiryDate"))
-                if midpoint is None or not (
-                    lower <= midpoint.date() <= (upper or Date.max)
-                ):
+                if midpoint is None or not (lower <= midpoint.date() <= (upper or Date.max)):
                     raise LsegSchemaError(f"Invalid option expiry in search for {underlying}")
                 split = max(midpoint.date(), lower + TimeDelta(days=1))
                 windows.extend(((split, upper), (lower, split - TimeDelta(days=1))))
