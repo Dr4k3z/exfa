@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import date as Date
+from datetime import timedelta as TimeDelta
 from decimal import Decimal, InvalidOperation
 from itertools import batched
+from math import isfinite
 
 import polars as pl
+from lseg.data.content import historical_pricing
 from lseg.data.content.ipa import financial_contracts
 from lseg.data.errors import LDError
 
@@ -19,8 +22,10 @@ from .adapters import PolarsAdapter
 from .lseg_provider import (
     LsegDataProvider,
     LsegSchemaError,
+    PriceField,
     extract_lseg_error_codes,
     join_timeseries,
+    normalize_prices,
     parse_date,
     parse_raw_table,
     rename_columns,
@@ -43,6 +48,69 @@ OPTION_PRICE_SCHEMA = {
         for name in (*OPTION_PRICE_FIELDS.values(), *OPTION_SUPPLEMENTAL_FIELDS.values())
     },
 }
+UNAVAILABLE_OPTION_PRICE_CODES = {
+    "TS.Interday.UserNotPermission.70112",
+    "TS.Interday.UserRequestError.90001",
+    "TS.Intraday.UserRequestError.90001",
+}
+
+
+def fetch_option_closes(
+    provider: LsegDataProvider[pl.DataFrame], ric: str, start_date: Date, end_date: Date
+) -> dict[Date, float] | None:
+    """
+    Fetch positive daily closes for one exact option RIC from Historical Pricing.
+    Return None for a RIC that Historical Pricing does not cover or entitle.
+    """
+
+    field = PriceField.CLOSE
+    try:
+        response = historical_pricing.summaries.Definition(
+            universe=ric,
+            start=start_date,
+            end=min(end_date, Date.max - TimeDelta(days=1)) + TimeDelta(days=1),
+            fields=[field],
+        ).get_data(session=provider.session)
+    except LDError as error:
+        responses = getattr(error, "response", None)
+        parts = responses if isinstance(responses, list) else [responses]
+        codes = {entry.code for part in parts for entry in getattr(part, "errors", ()) or ()}
+        if codes and codes <= UNAVAILABLE_OPTION_PRICE_CODES:
+            return None
+        if getattr(error, "code", None) is None and len(codes) == 1:
+            code = next(iter(codes))
+            if isinstance(code, int):
+                raise LDError(code=code, message=str(error)) from error
+        raise
+
+    if not response.is_success or response.errors:
+        codes = {error.code for error in response.errors or ()}
+        if codes and codes <= UNAVAILABLE_OPTION_PRICE_CODES:
+            return None
+        code = next(iter(codes)) if len(codes) == 1 else None
+        error_args = {"code": code} if isinstance(code, int) else {}
+        raise LDError(
+            message=f"LSEG Historical Pricing failed for {ric}: {response.errors}",
+            **error_args,
+        )
+
+    raw = getattr(response.data, "raw", None)
+    if not isinstance(raw, dict):
+        raise LsegSchemaError(f"Invalid Historical Pricing response for {ric}")
+    universe = raw.get("universe")
+    if not isinstance(universe, Mapping) or universe.get("ric") != ric:
+        raise LsegSchemaError(f"Historical Pricing response did not identify {ric}")
+    data = normalize_prices(raw, [ric], field)
+    closes: dict[Date, float] = {}
+    for timestamp, close in zip(data["date"], data["close"], strict=True):
+        date = parse_date(timestamp)
+        if date is None or not start_date <= date.date() <= end_date:
+            continue
+        if isinstance(close, (int, float)) and isfinite(close) and close > 0:
+            if date.date() in closes:
+                raise LsegSchemaError(f"Multiple daily closes for {ric} on {date.date()}")
+            closes[date.date()] = float(close)
+    return closes
 
 
 def parse_exercise_type(value: object) -> ExerciseType | None:

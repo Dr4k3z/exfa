@@ -67,16 +67,21 @@ uv run data/jobs/get_option_prices.py --product AAPL --maturity-date 2026-12-18 
 ```
 
 Use `--product` with an exact stored product name and `--maturity-date` with
-an exact expiry. The filters can be used independently and apply to the
-instruments selected for pricing. The pricing dates determine which closes
-to download.
+an exact expiry. The filters can be used independently. By default the job
+discovers listed options for all stored products, with expiries on or after
+the first pricing date. The default pricing date is the previous weekday.
 
-The job resolves LSEG RICs using the stored underlying RIC, maturity date,
-strike, and option side. If multiple eligible RICs match an instrument, it
-chooses the first alphabetically. It writes daily closes to
-`lseg.ref_prices.ref_price`, keyed by date and instrument ID. The default date
-is the previous weekday. Use `--batch-size` to adjust the default of 25 RICs per
-request. Reruns retain stored values when a fresh response has gaps.
+The job requests daily closes from LSEG Historical Pricing (`TRDPRC_1`) and
+prefers standard contracts when multiple eligible RICs match the same
+instrument. It checks alternative RICs for gaps and preserves stored
+exercise style and currency. It adds maturity and instrument rows for newly
+priced contracts, then writes finite positive closes to
+`lseg.ref_prices.ref_price`, keyed by date and instrument ID.
+
+Use `--batch-size` to change how many contracts are processed before each
+PostgreSQL commit. The default is 25. Unavailable RICs are reported separately
+from request failures. Successful batches remain saved if a later request
+fails, and reruns retain stored values where fresh closes are missing.
 
 ## Download option data
 
