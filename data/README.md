@@ -40,21 +40,23 @@ Apply the current [option schema](option_data_schema.sql), then run the
 instrument job after populating `lseg.maturities`.
 
 ```sh
-uv run data/jobs/get_instruments.py
-uv run data/jobs/get_instruments.py --max-strikes 100
-uv run data/jobs/get_instruments.py --product AAPL --maturity-date 2026-12-18
+uv run data/jobs/set_up/get_instruments.py
+uv run data/jobs/set_up/get_instruments.py --max-strikes 100
+uv run data/jobs/set_up/get_instruments.py --product AAPL --maturity-date 2026-12-18
 ```
 
 Use `--product` with an exact stored product name and `--maturity-date` with
 an exact expiry in `YYYY-MM-DD` format. Either filter can be used on its own.
 
 By default the job loads all positive strike levels with a call or put quote
-for each stored maturity that has no instruments. When set, `--max-strikes`
+for each selected maturity. When set, `--max-strikes`
 takes the lowest distinct strike levels per maturity and includes both sides wherever quoted. The job
 stores validated instruments in `lseg.instruments`. The `name` column holds
 the computed contract name, such as `AAPL 2026-12-18 250 C`. The job
-also stores the exercise type (`A` or `E`) and currency when available.
-Reruns skip a maturity as soon as it has at least one stored instrument.
+also stores the exercise type (`A` or `E`), currency when available, and the
+exact `lseg_ric` from the selected LSEG listing. The job prefers standard listings.
+Apply the current schema to add `lseg_ric` to an existing catalog, then rerun the
+instrument job with the desired filters to fill missing RICs on matching rows.
 The job skips quotes for which LSEG cannot supply a supported exercise type.
 [LSEG listed-option contract reference](https://developers.lseg.com/en/api-catalog/refinitiv-data-platform/refinitiv-data-platform-apis/documentation/manuals-and-guides/ipa-financial-contracts/ipa-financial-contracts-option-contracts-eti)
 
@@ -68,15 +70,14 @@ uv run data/jobs/get_option_prices.py --product AAPL --maturity-date 2026-12-18 
 
 Use `--product` with an exact stored product name and `--maturity-date` with
 an exact expiry. The filters can be used independently. By default the job
-discovers listed options for all stored products, with expiries on or after
+prices stored instruments for all stored products, with expiries on or after
 the first pricing date. The default pricing date is the previous weekday.
 
-The job requests daily closes from LSEG Historical Pricing (`TRDPRC_1`) and
-prefers standard contracts when multiple eligible RICs match the same
-instrument. It checks alternative RICs for gaps and preserves stored
-exercise style and currency. It adds maturity and instrument rows for newly
-priced contracts, then writes finite positive closes to
-`lseg.ref_prices.ref_price`, keyed by date and instrument ID.
+The job requests daily closes from LSEG Historical Pricing (`TRDPRC_1`) using
+the stored RIC. For older rows missing a RIC it looks up candidates with
+matching contract terms and reports any rows it could not resolve. It writes
+finite positive closes to `lseg.ref_prices.ref_price`, keyed by date and the
+existing instrument ID.
 
 Use `--batch-size` to change how many contracts are processed before each
 PostgreSQL commit. The default is 25. Unavailable RICs are reported separately

@@ -8,8 +8,7 @@ import polars as pl
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
-from exfa.data_model.maturities import Maturity
-from exfa.data_model.products import Product
+from exfa.data_model import Maturity, Product
 from exfa.utils import logger
 
 DEFAULT_MAX_MATURITIES = 12
@@ -101,9 +100,7 @@ def parse_args() -> Namespace:
 def main() -> None:
     args = parse_args()
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_ids = (
-            postgres.find_products(args.product) if args.product is not None else None
-        )
+        product_ids = postgres.find_products(args.product) if args.product is not None else None
         if product_ids == []:
             logger.warning(f"No stored product named {args.product!r}")
             return

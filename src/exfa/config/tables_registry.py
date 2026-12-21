@@ -28,6 +28,9 @@ Instruments_Table = PostgresTable(
 OptionReferencePrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_prices"
 )
+OptionReferenceData_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="ref_data"
+)
 RefPrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_underlying_prices"
 )

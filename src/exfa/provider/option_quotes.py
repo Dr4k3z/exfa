@@ -15,7 +15,7 @@ from lseg.data.errors import LDError
 from exfa.config import PostgresTable, tables_registry
 from exfa.data_model.instruments import Instrument
 from exfa.data_model.maturities import Maturity
-from exfa.data_model.utils import ExerciseType, OptionType, format_strike
+from exfa.data_model.utils import ExerciseType, OptionType
 from exfa.utils import logger
 
 from .adapters import PolarsAdapter
@@ -53,6 +53,17 @@ UNAVAILABLE_OPTION_PRICE_CODES = {
     "TS.Interday.UserRequestError.90001",
     "TS.Intraday.UserRequestError.90001",
 }
+
+
+def format_option_history_ric(ric: str, expiry: Date, as_of: Date) -> str:
+    """
+    Append LSEG's archive suffix to an expired option's active RIC.
+    """
+
+    if as_of <= expiry or "^" in ric:
+        return ric
+    month = "ABCDEFGHIJKL"[expiry.month - 1]
+    return f"{ric}^{month}{expiry.year % 100:02d}"
 
 
 def fetch_option_closes(
@@ -219,6 +230,7 @@ def parse_listed_instrument(
         option_type=side,
         exercise_type=exercise_type,
         currency=(currency.strip() or None) if isinstance(currency, str) else None,
+        lseg_ric=ric,
     )
 
 
@@ -236,13 +248,14 @@ def resolve_option_rics(
         if underlying_ric is None:
             continue
         by_terms = {
-            (row["strike"], row["option_type"]): row for row in group.iter_rows(named=True)
+            (Decimal(row["strike"]), row["option_type"]): row
+            for row in group.iter_rows(named=True)
         }
         quotes = provider.request_option_contracts(
             underlying_ric, maturity_date, maturity_date, exact_rics=True
         )[underlying_ric]
-        matched: dict[str, str] = {}
-        for hit in quotes:
+        matched: dict[str, tuple[bool, str]] = {}
+        for hit in enrich_option_exercise_styles(provider, quotes):
             ric = hit.get("RIC")
             side = parse_option_type(hit.get("CallPutOption"))
             expiry = parse_date(hit.get("ExpiryDate"))
@@ -256,7 +269,7 @@ def resolve_option_rics(
                 continue
             if not strike.is_finite() or strike <= 0:
                 continue
-            row = by_terms.get((format_strike(strike), side))
+            row = by_terms.get((strike, side))
             if row is None:
                 continue
             currency = hit.get("Currency")
@@ -271,16 +284,12 @@ def resolve_option_rics(
             if style is not None and style != row["exercise_type"]:
                 continue
             identifier = row["instrument_id"]
-            ric = ric.strip()
-            matched[identifier] = min(ric, matched.get(identifier, ric))
+            quote = (hit.get("ContractType") != "Standard", ric.strip())
+            matched[identifier] = min(quote, matched.get(identifier, quote))
         contracts.extend(
-            (identifier, maturity_date, ric) for identifier, ric in matched.items()
+            (identifier, maturity_date, ric) for identifier, (_, ric) in matched.items()
         )
 
-    if len(contracts) < instruments.height:
-        logger.warning(
-            f"No LSEG RIC matched {instruments.height - len(contracts):,} stored instruments"
-        )
     return pl.DataFrame(
         contracts,
         schema={"instrument_id": pl.String, "maturity_date": pl.Date, "ric": pl.String},

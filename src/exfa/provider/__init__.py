@@ -1,4 +1,5 @@
 from .adapters import Adapter, PandasAdapter, PolarsAdapter
+from .lseg_payload import LsegHistoricalPayload
 from .lseg_provider import (
     DEFAULT_PRICE_FIELDS,
     LsegConfig,
@@ -13,6 +14,7 @@ __all__ = [
     "Adapter",
     "LsegConfig",
     "LsegDataProvider",
+    "LsegHistoricalPayload",
     "LsegSchemaError",
     "PandasAdapter",
     "PolarsAdapter",

@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date as Date
-from decimal import Decimal
 from itertools import batched
 from threading import Lock
 from time import monotonic, sleep
-from uuid import UUID
 
 import polars as pl
 from httpx import TransportError
@@ -16,25 +13,15 @@ from lseg.data.errors import LDError
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
-from exfa.data_model.instruments import Instrument
-from exfa.data_model.maturities import Maturity
 from exfa.data_model.products import Product
-from exfa.data_model.utils import OptionType, format_strike
 from exfa.provider import LsegSchemaError
-from exfa.provider.lseg_provider import parse_date
 from exfa.provider.option_quotes import (
-    enrich_option_exercise_styles,
     fetch_option_closes,
-    parse_listed_instrument,
-    parse_option_type,
+    format_option_history_ric,
+    resolve_option_rics,
     write_option_reference_prices,
-    write_option_table,
 )
 from exfa.utils import get_last_business_date, logger
-
-type ContractTerms = tuple[Date, Decimal, OptionType]
-type OptionQuotes = Sequence[tuple[str, Instrument]]
-type PricedInstrument = tuple[Instrument, dict[Date, float]]
 
 RETRYABLE_CODES = {408, 429, 500, 502, 503, 504}
 REQUEST_INTERVAL = 0.30
@@ -42,7 +29,7 @@ REQUEST_INTERVAL = 0.30
 
 def parse_args() -> Namespace:
     parser = ArgumentParser(
-        description="Discover listed options and load their daily LSEG closes into PostgreSQL."
+        description="Load daily LSEG closes for stored PostgreSQL option instruments."
     )
     parser.add_argument("--product", help="Exact product name in PostgreSQL, for example AAPL")
     parser.add_argument(
@@ -73,190 +60,6 @@ def parse_args() -> Namespace:
     return args
 
 
-def match_option_terms(
-    instrument: Instrument, exercise_type: str, currency: str | None
-) -> bool:
-    return instrument.exercise_type == exercise_type and (
-        instrument.currency is None or currency is None or instrument.currency == currency
-    )
-
-
-def discover_option_quotes(
-    provider: LsegDataProvider[pl.DataFrame],
-    product: Product,
-    first_expiry: Date,
-    last_expiry: Date | None,
-    stored_instruments: pl.DataFrame,
-) -> list[OptionQuotes]:
-    """
-    Group listed quotes by catalog key and put standard contracts first.
-    """
-
-    underlying = product.underlying_ric
-    if underlying is None:
-        return []
-    hits = provider.request_option_contracts(
-        underlying, first_expiry, last_expiry, exact_rics=True
-    )[underlying]
-    stored = {
-        (expiry, Decimal(strike), side): (exercise_type, currency)
-        for expiry, strike, side, exercise_type, currency in stored_instruments.select(
-            "maturity_date", "strike", "option_type", "exercise_type", "currency"
-        ).iter_rows()
-    }
-    maturities: dict[Date, Maturity] = {}
-    groups: dict[ContractTerms, list[tuple[bool, str, Instrument]]] = {}
-    seen: dict[str, Instrument] = {}
-    for hit in enrich_option_exercise_styles(provider, hits):
-        expiry_time = parse_date(hit.get("ExpiryDate"))
-        if expiry_time is None:
-            continue
-        expiry = expiry_time.date()
-        if expiry < first_expiry or (last_expiry is not None and expiry > last_expiry):
-            continue
-        if expiry not in maturities:
-            maturities[expiry] = Maturity(product=product, maturity_date=expiry)
-        instrument = parse_listed_instrument(maturities[expiry], hit)
-        if (
-            instrument is None
-            and (side := parse_option_type(hit.get("CallPutOption"))) is not None
-        ):
-            strike = Decimal(str(hit.get("StrikePrice")))
-            stored_terms = stored.get((expiry, strike, side)) if strike.is_finite() else None
-            if stored_terms is not None:
-                instrument = parse_listed_instrument(
-                    maturities[expiry], hit | {"ExerciseStyle": stored_terms[0]}
-                )
-        if instrument is None:
-            continue
-        terms = expiry, instrument.strike, instrument.option_type
-        if terms in stored and not match_option_terms(instrument, *stored[terms]):
-            continue
-        ric = str(hit["RIC"]).strip()
-        if ric in seen:
-            if seen[ric] != instrument:
-                raise LsegSchemaError(f"Conflicting contract definitions for {ric}")
-            continue
-        seen[ric] = instrument
-        groups.setdefault(terms, []).append(
-            (hit.get("ContractType") != "Standard", ric, instrument)
-        )
-
-    return [
-        [
-            (ric, instrument)
-            for _, ric, instrument in sorted(groups[terms], key=lambda q: q[:2])
-        ]
-        for terms in sorted(groups)
-    ]
-
-
-def save_option_closes(
-    postgres: PostgresProvider[pl.DataFrame], priced: Sequence[PricedInstrument]
-) -> int:
-    """
-    Insert the priced catalog entries and write closes under the actual PostgreSQL IDs.
-    """
-
-    if not priced:
-        return 0
-    maturities = {
-        instrument.maturity.maturity_date: instrument.maturity for instrument, _ in priced
-    }
-    product_id = priced[0][0].product_id
-    maturity_rows = pl.DataFrame(
-        [
-            (str(m.maturity_id), str(m.product_id), m.maturity_date)
-            for m in maturities.values()
-        ],
-        schema=["maturity_id", "product_id", "maturity_date"],
-        orient="row",
-    )
-    with postgres.connection.transaction():
-        write_option_table(
-            postgres,
-            tables_registry.Maturities_Table,
-            maturity_rows,
-            ("product_id", "maturity_date"),
-            immutable_columns=maturity_rows.columns,
-        )
-        stored_maturities = postgres.get_maturities(
-            postgres.find_maturities(product_id, min(maturities), max(maturities))
-        )
-        maturity_ids = dict(
-            stored_maturities.select("maturity_date", "maturity_id").iter_rows()
-        )
-        rows = []
-        for instrument, _ in priced:
-            maturity_id = UUID(maturity_ids[instrument.maturity.maturity_date])
-            if maturity_id != instrument.maturity_id:
-                maturity = instrument.maturity.model_copy(update={"maturity_id": maturity_id})
-                instrument = Instrument(
-                    maturity=maturity,
-                    strike=instrument.strike,
-                    option_type=instrument.option_type,
-                    exercise_type=instrument.exercise_type,
-                    currency=instrument.currency,
-                )
-            rows.append(
-                (
-                    str(instrument.instrument_id),
-                    str(maturity_id),
-                    instrument.instrument_name,
-                    format_strike(instrument.strike),
-                    instrument.option_type,
-                    instrument.exercise_type,
-                    instrument.currency,
-                )
-            )
-        instrument_rows = pl.DataFrame(
-            rows,
-            schema={
-                "instrument_id": pl.String,
-                "maturity_id": pl.String,
-                "name": pl.String,
-                "strike": pl.String,
-                "option_type": pl.String,
-                "exercise_type": pl.String,
-                "currency": pl.String,
-            },
-            orient="row",
-        )
-        write_option_table(
-            postgres,
-            tables_registry.Instruments_Table,
-            instrument_rows,
-            ("maturity_id", "strike", "option_type"),
-            immutable_columns=instrument_rows.columns,
-        )
-        stored = {
-            (row["maturity_date"], row["strike"], row["option_type"]): row
-            for row in postgres.get_instruments(
-                maturity_ids=[UUID(maturity_ids[expiry]) for expiry in maturities]
-            ).iter_rows(named=True)
-        }
-        observations: list[tuple[Date, str, float]] = []
-        for instrument, closes in priced:
-            row = stored[
-                (
-                    instrument.maturity.maturity_date,
-                    format_strike(instrument.strike),
-                    instrument.option_type,
-                )
-            ]
-            if not match_option_terms(instrument, row["exercise_type"], row["currency"]):
-                raise ValueError(f"Stored terms differ for {instrument.instrument_name}")
-            observations.extend(
-                (date, row["instrument_id"], price) for date, price in closes.items()
-            )
-        return write_option_reference_prices(
-            postgres,
-            pl.DataFrame(
-                observations, schema=["date", "instrument_id", "close"], orient="row"
-            ),
-        )
-
-
 def load_product_closes(
     provider: LsegDataProvider[pl.DataFrame],
     postgres: PostgresProvider[pl.DataFrame],
@@ -272,11 +75,42 @@ def load_product_closes(
 
     first_expiry = maturity_date or start
     maturity_ids = postgres.find_maturities(product.product_id, first_expiry, maturity_date)
-    instruments = postgres.get_instruments(maturity_ids=maturity_ids)
-    groups = discover_option_quotes(
-        provider, product, first_expiry, maturity_date, instruments
+    instruments = postgres.get_instruments(
+        maturity_ids=maturity_ids,
+        columns=(
+            "instrument_id",
+            "maturity_id",
+            "strike",
+            "option_type",
+            "exercise_type",
+            "currency",
+            "lseg_ric",
+        ),
     )
-    logger.info(f"{product}: found {len(groups):,} option contracts for pricing")
+    if instruments.is_empty():
+        return 0, 0
+
+    maturities = postgres.get_maturities(maturity_ids, columns=("maturity_id", "maturity_date"))
+    instruments = instruments.join(maturities, on="maturity_id", validate="m:1")
+    missing_rics = instruments.filter(pl.col("lseg_ric").is_null())
+    if not missing_rics.is_empty() and product.underlying_ric is not None:
+        resolved = resolve_option_rics(
+            provider,
+            missing_rics.with_columns(pl.lit(product.underlying_ric).alias("underlying_ric")),
+        )
+        instruments = instruments.join(
+            resolved.select("instrument_id", "ric"), on="instrument_id", how="left", validate="1:1"
+        ).with_columns(pl.coalesce("lseg_ric", "ric").alias("lseg_ric"))
+
+    contracts = instruments.filter(pl.col("lseg_ric").is_not_null()).select(
+        "instrument_id", "maturity_date", "lseg_ric"
+    )
+    if contracts.height < instruments.height:
+        logger.warning(
+            f"{product}: skipping {instruments.height - contracts.height:,} instruments without a RIC"
+        )
+    logger.info(f"{product}: found {contracts.height:,} stored option contracts for pricing")
+    as_of = Date.today()
     pace = Lock()
     next_request = 0.0
 
@@ -296,49 +130,35 @@ def load_product_closes(
                 sleep(2**attempt)
         raise AssertionError("Option close request did not complete")
 
-    def price_quotes(
-        quotes: OptionQuotes,
-    ) -> tuple[PricedInstrument | None, list[tuple[str, Exception]], int]:
-        selected = None
-        closes: dict[Date, float] = {}
-        errors: list[tuple[str, Exception]] = []
-        unavailable = 0
-        last_date = min(end, quotes[0][1].maturity.maturity_date)
-        for ric, instrument in quotes:
-            if selected is not None and not match_option_terms(
-                instrument, selected.exercise_type, selected.currency
-            ):
-                continue
-            try:
-                prices = fetch(ric, last_date)
-            except (LDError, TransportError, LsegSchemaError) as error:
-                errors.append((ric, error))
-                continue
-            if prices is None:
-                unavailable += 1
-                continue
-            if prices:
-                if selected is None or (
-                    selected.currency is None and instrument.currency is not None
-                ):
-                    selected = instrument
-                for date, price in prices.items():
-                    closes.setdefault(date, price)
-                if len(closes) == (last_date - start).days + 1:
-                    break
-        return (None if selected is None else (selected, closes)), errors, unavailable
+    def price_instrument(
+        contract: tuple[str, Date, str],
+    ) -> tuple[list[tuple[Date, str, float]], tuple[str, Exception] | None, bool]:
+        instrument_id, expiry, ric = contract
+        history_ric = format_option_history_ric(ric, expiry, as_of)
+        try:
+            prices = fetch(history_ric, min(end, expiry))
+        except (LDError, TransportError, LsegSchemaError) as error:
+            return [], (history_ric, error), False
+        observations = [(date, instrument_id, price) for date, price in (prices or {}).items()]
+        return observations, None, prices is None
 
     saved = failed = processed = unavailable = 0
     with ThreadPoolExecutor(max_workers=8) as executor:
-        for batch in batched(groups, batch_size, strict=False):
-            priced: list[PricedInstrument] = []
+        for batch in batched(contracts.iter_rows(), batch_size, strict=False):
+            observations: list[tuple[Date, str, float]] = []
             errors: list[tuple[str, Exception]] = []
-            for result, quote_errors, unavailable_quotes in executor.map(price_quotes, batch):
-                if result is not None:
-                    priced.append(result)
-                errors.extend(quote_errors)
-                unavailable += unavailable_quotes
-            saved += save_option_closes(postgres, priced)
+            for prices, error, missing_history in executor.map(price_instrument, batch):
+                observations.extend(prices)
+                if error is not None:
+                    errors.append(error)
+                unavailable += missing_history
+            if observations:
+                saved += write_option_reference_prices(
+                    postgres,
+                    pl.DataFrame(
+                        observations, schema=["date", "instrument_id", "close"], orient="row"
+                    ),
+                )
             failed += len(errors)
             processed += len(batch)
             if errors:
@@ -347,7 +167,7 @@ def load_product_closes(
                     f"{product}: {len(errors):,} requests failed in batch, including {ric}: {error}"
                 )
             logger.info(
-                f"{product}: checked {processed:,}/{len(groups):,} contracts, saved {saved:,} closes"
+                f"{product}: checked {processed:,}/{contracts.height:,} contracts, saved {saved:,} closes"
             )
     if unavailable:
         logger.warning(
@@ -375,9 +195,6 @@ def main() -> None:
         with LsegDataProvider(adapter=adapter) as provider:
             for row in products.iter_rows(named=True):
                 product = Product.model_validate(row)
-                if product.underlying_ric is None:
-                    logger.warning(f"Skipping {product} without an underlying RIC")
-                    continue
                 count, failures = load_product_closes(
                     provider,
                     postgres,

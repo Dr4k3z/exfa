@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import final, override
+from typing import Annotated, final, override
 from uuid import UUID
 
 from pydantic import (
     Field,
+    StringConstraints,
     computed_field,
 )
 
@@ -27,6 +28,7 @@ class Instrument(DataModel):
     option_type: OptionType
     exercise_type: ExerciseType
     currency: MetadataLabel | None = None
+    lseg_ric: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^\S+$")]
 
     instrument_id: UUID = Field(
         default_factory=lambda data: compute_option_uuid(
@@ -63,7 +65,8 @@ class Instrument(DataModel):
             "maturity_id",
             "strike",
             "option_type",
-            "name",
+            "instrument_name",
             "exercise_type",
             "currency",
+            "lseg_ric",
         )

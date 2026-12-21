@@ -593,13 +593,13 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         columns: Sequence[str] | None = None,
     ) -> T:
         """
-        Read maturities, optionally restricted to those without instruments.
+        Read maturities, optionally restricted to the given maturity IDs.
         """
 
         query = sql.SQL("""
             SELECT 
                 {}
-            FROM {} AS
+            FROM {}
             WHERE (%(ids)s::uuid[] IS NULL OR maturity_id = ANY(%(ids)s::uuid[]))
             ORDER BY product_id, maturity_date
         """).format(

@@ -16,19 +16,29 @@ def get_last_business_date() -> Date:
     return last_business_day
 
 
-def get_last_trading_day(cal: str | mcal.MarketCalendar = TradingCalendar.EUREX) -> Date:
+def get_last_trading_day(
+    cal: str | mcal.MarketCalendar = TradingCalendar.EUREX, n_last: int = 1
+) -> Date:
     market = mcal.get_calendar(cal) if isinstance(cal, str) else cal
     yesterday = DateTime.now(market.tz).date() - TimeDelta(days=1)
-    sessions = get_trading_days(yesterday - TimeDelta(days=365), yesterday, market)
-    if not sessions:
-        raise ValueError(f"No trading sessions found for {market.name} in the past year")
-    return sessions[-1]
+
+    lookback = max(365, 2 * n)
+
+    while True:
+        sessions = get_trading_days(
+            yesterday - TimeDelta(days=lookback),
+            yesterday,
+            market,
+        )
+        if len(sessions) >= n_last:
+            return sessions[-n]
+
+        lookback *= 2
 
 
 def get_business_days(start_date: Date, end_date: Date) -> list[Date]:
     days = (
-        start_date + TimeDelta(days=offset)
-        for offset in range((end_date - start_date).days + 1)
+        start_date + TimeDelta(days=offset) for offset in range((end_date - start_date).days + 1)
     )
     return [day for day in days if day.weekday() < 5]
 

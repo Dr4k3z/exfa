@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date as Date
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+import polars as pl
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -41,3 +43,28 @@ class DataModel(BaseModel, ABC):
 
     def to_db_row(self) -> dict[str, object]:
         return {name: getattr(self, name) for name in self.database_fields()}
+
+
+PYTHON_TO_POLARS: dict[object, pl.DataType] = {
+    str: pl.String(),
+    int: pl.Int64(),
+    float: pl.Float64(),
+    bool: pl.Boolean(),
+    Date: pl.Date(),
+    UUID: pl.String(),
+}
+
+
+def polars_dtype(annotation: object) -> pl.DataType:
+    args = get_args(annotation)
+
+    if type(None) in args:
+        non_null = tuple(arg for arg in args if arg is not type(None))
+
+        if len(non_null) == 1:
+            annotation = non_null[0]
+
+    if annotation not in PYTHON_TO_POLARS:
+        raise TypeError(f"Unsupported annotation: {annotation}")
+
+    return PYTHON_TO_POLARS[annotation]

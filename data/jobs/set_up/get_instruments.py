@@ -6,29 +6,16 @@ from datetime import date as Date
 from uuid import UUID
 
 import polars as pl
+from psycopg import sql
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
-from exfa.data_model.instruments import Instrument
-from exfa.data_model.maturities import Maturity
-from exfa.data_model.products import Product
-from exfa.data_model.utils import format_strike
+from exfa.data_model import Instrument, Maturity, Product
 from exfa.provider.option_quotes import (
     enrich_option_exercise_styles,
     parse_listed_instrument,
-    write_option_table,
 )
 from exfa.utils import logger
-
-INSTRUMENT_SCHEMA = {
-    "instrument_id": pl.String,
-    "maturity_id": pl.String,
-    "name": pl.String,
-    "strike": pl.String,
-    "option_type": pl.String,
-    "exercise_type": pl.String,
-    "currency": pl.String,
-}
 
 
 def build_instruments(
@@ -38,23 +25,21 @@ def build_instruments(
     Validate listed options and select one RIC per strike and side.
     """
 
-    instruments: dict[UUID, tuple[str, Instrument]] = {}
+    instruments: dict[UUID, tuple[tuple[bool, str], Instrument]] = {}
     for hit in hits:
         instrument = parse_listed_instrument(maturity, hit)
         if instrument is None:
             continue
-        ric = str(hit["RIC"]).strip()
+        priority = (hit.get("ContractType") != "Standard", str(hit["RIC"]).strip())
         selected = instruments.get(instrument.instrument_id)
-        if selected is None or ric < selected[0]:
-            instruments[instrument.instrument_id] = (ric, instrument)
+        if selected is None or priority < selected[0]:
+            instruments[instrument.instrument_id] = (priority, instrument)
 
     strikes = set(sorted({item.strike for _, item in instruments.values()})[:max_strikes])
     return [item for _, item in instruments.values() if item.strike in strikes]
 
 
-def load_instruments(
-    maturities: Sequence[Maturity], max_strikes: int | None
-) -> list[Instrument]:
+def load_instruments(maturities: Sequence[Maturity], max_strikes: int | None) -> list[Instrument]:
     """
     Discover option contracts for the exact RIC and expiry of each stored maturity.
     """
@@ -89,36 +74,31 @@ def save_instruments(
     instruments: Sequence[Instrument],
 ) -> None:
     """
-    Store canonical names and preserve instrument IDs and quote metadata on reruns.
+    Store canonical names and fill missing RICs for matching catalog rows.
     """
 
     if not instruments:
         return
-    rows = pl.DataFrame(
-        [
-            (
-                str(instrument.instrument_id),
-                str(instrument.maturity_id),
-                instrument.instrument_name,
-                format_strike(instrument.strike),
-                instrument.option_type,
-                instrument.exercise_type,
-                instrument.currency,
-            )
-            for instrument in instruments
-        ],
-        schema=INSTRUMENT_SCHEMA,
-        orient="row",
-    )
-    keys = ("maturity_id", "strike", "option_type")
-    with postgres.connection.transaction():
-        write_option_table(
-            postgres,
-            tables_registry.Instruments_Table,
-            rows,
-            keys,
-            immutable_columns=("instrument_id", "exercise_type", "currency"),
+    query = sql.SQL("""
+        INSERT INTO {} AS existing
+            (instrument_id, maturity_id, instrument_name, strike, option_type, exercise_type, currency, lseg_ric)
+        VALUES (
+            %(instrument_id)s, %(maturity_id)s, %(instrument_name)s, %(strike)s,
+            %(option_type)s, %(exercise_type)s, %(currency)s, %(lseg_ric)s
         )
+        ON CONFLICT (maturity_id, strike, option_type) DO UPDATE SET
+            instrument_name = EXCLUDED.instrument_name,
+            lseg_ric = CASE
+                WHEN existing.lseg_ric IS NULL
+                    AND existing.exercise_type = EXCLUDED.exercise_type
+                    AND (existing.currency IS NULL OR EXCLUDED.currency IS NULL
+                        OR existing.currency = EXCLUDED.currency)
+                THEN EXCLUDED.lseg_ric
+                ELSE existing.lseg_ric
+            END
+        """).format(tables_registry.Instruments_Table.identifier)
+    with postgres.connection.transaction(), postgres.connection.cursor() as cursor:
+        cursor.executemany(query, (instrument.to_db_row() for instrument in instruments))
 
 
 def parse_args() -> Namespace:
@@ -145,9 +125,7 @@ def parse_args() -> Namespace:
 def main() -> None:
     args = parse_args()
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_ids = (
-            postgres.find_products(args.product) if args.product is not None else None
-        )
+        product_ids = postgres.find_products(args.product) if args.product is not None else None
         if product_ids == []:
             logger.warning(f"No stored product named {args.product!r}")
             return
