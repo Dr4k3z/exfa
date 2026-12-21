@@ -17,7 +17,8 @@ def load_products(rics: Sequence[str]) -> list[Product]:
     """
 
     products = [
-        Product.from_underlying_ric(ric) for ric in dict.fromkeys(name.strip() for name in rics)
+        Product.from_underlying_ric(ric)
+        for ric in dict.fromkeys(name.strip() for name in rics)
     ]
     with LsegDataProvider() as provider:
         products = provider.enrich_products(products)
@@ -36,7 +37,9 @@ def load_products(rics: Sequence[str]) -> list[Product]:
     return products
 
 
-def save_products(postgres: PostgresProvider[pl.DataFrame], products: Sequence[Product]) -> int:
+def save_products(
+    postgres: PostgresProvider[pl.DataFrame], products: Sequence[Product]
+) -> int:
     """
     Upsert products by exact RIC and retain their existing IDs and non-null metadata.
     """
@@ -65,7 +68,9 @@ def save_products(postgres: PostgresProvider[pl.DataFrame], products: Sequence[P
 
 def parse_args() -> Namespace:
     parser = ArgumentParser(description="Refresh LSEG product metadata in PostgreSQL.")
-    parser.add_argument("--index-components", default="0#.STOXX50E", help="Components of the index")
+    parser.add_argument(
+        "--index-components", default="0#.STOXX50E", help="Components of the index"
+    )
     parser.add_argument("--rics", nargs="+", default=None, help="Exact LSEG RICs to refresh")
     return parser.parse_args()
 
@@ -85,7 +90,9 @@ def main() -> None:
     products = load_products(rics)
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
         saved = save_products(postgres, products)
-    logger.info(f"Upserted {saved:,} products in {tables_registry.Products_Table.qualified_name}")
+    logger.info(
+        f"Upserted {saved:,} products in {tables_registry.Products_Table.qualified_name}"
+    )
 
 
 if __name__ == "__main__":

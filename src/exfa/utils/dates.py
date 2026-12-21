@@ -22,7 +22,7 @@ def get_last_trading_day(
     market = mcal.get_calendar(cal) if isinstance(cal, str) else cal
     yesterday = DateTime.now(market.tz).date() - TimeDelta(days=1)
 
-    lookback = max(365, 2 * n)
+    lookback = max(365, 2 * n_last)
 
     while True:
         sessions = get_trading_days(
@@ -31,14 +31,15 @@ def get_last_trading_day(
             market,
         )
         if len(sessions) >= n_last:
-            return sessions[-n]
+            return sessions[-n_last]
 
         lookback *= 2
 
 
 def get_business_days(start_date: Date, end_date: Date) -> list[Date]:
     days = (
-        start_date + TimeDelta(days=offset) for offset in range((end_date - start_date).days + 1)
+        start_date + TimeDelta(days=offset)
+        for offset in range((end_date - start_date).days + 1)
     )
     return [day for day in days if day.weekday() < 5]
 

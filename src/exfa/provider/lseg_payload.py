@@ -46,8 +46,9 @@ def iter_lseg_payloads(
 
         else:
             error = LSEG_ERROR_ADAPTER.validate_python(raw)
-
-            logger.warning(f"LSEG request failed for {error['universe']['ric']}: {error['status']}")
+            logger.warning(
+                f"LSEG request failed for {error['universe']['ric']}: {error['status']}"
+            )
 
     else:
         raise TypeError(f"Unexpected LSEG payload type: {type(raw).__name__}")

@@ -100,7 +100,9 @@ def parse_args() -> Namespace:
 def main() -> None:
     args = parse_args()
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_ids = postgres.find_products(args.product) if args.product is not None else None
+        product_ids = (
+            postgres.find_products(args.product) if args.product is not None else None
+        )
         if product_ids == []:
             logger.warning(f"No stored product named {args.product!r}")
             return

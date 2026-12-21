@@ -1,48 +1,17 @@
 from argparse import ArgumentParser, Namespace
-from collections.abc import Iterable
 from datetime import date as Date
-from math import isfinite
 from uuid import UUID
 
 import polars as pl
 from lseg.data.content import historical_pricing
+from pydantic import ValidationError
 
 from exfa.config import TradingCalendar, tables_registry
-from exfa.data_model import RefData
+from exfa.data_model import RefData, ref_data_to_dataframe
 from exfa.provider import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.provider.lseg_payload import iter_lseg_payloads
-from exfa.provider.option_quotes import write_option_table
 from exfa.utils.dates import get_last_trading_day
 from exfa.utils.logger import logger
-
-LSEG_REF_DATA_FIELDS = {
-    # Market Prices
-    "OPEN_PRC": "open_price",
-    "TRDPRC_1": "close_price",
-    "HIGH_1": "high_price",
-    "LOW_1": "low_price",
-    "BID": "bid",
-    "ASK": "ask",
-    "MID_PRICE": "mid_price",
-    "BID_INDCTV": "bid_indicative",
-    "ASK_INDCTV": "ask_indicative",
-    "THEO_VALUE": "theo",
-    # Volatilities
-    "IMP_VOLT": "implied_volatility",
-    "IMP_VOLTA": "implied_volatility_ask",
-    "IMP_VOLTB": "implied_volatility_bid",
-    # Greeks
-    "DELTA": "delta",
-    "GAMMA": "gamma",
-    "VEGA": "vega",
-    "THETA": "theta",
-    "RHO": "rho",
-    # Trading Activity
-    "ACVOL_UNS": "volume",
-    "OPINT_1": "open_interest",
-    "PCTCHNG": "percentage_px_change",
-    "NETCHNG_1": "net_absolute_px_change",
-}
 
 
 def fetch_option_data(
@@ -56,7 +25,10 @@ def fetch_option_data(
     )
 
     response = historical_pricing.summaries.Definition(
-        universe=list(instrument_ids), start=start_date, end=end_date
+        universe=list(instrument_ids),
+        fields=list(RefData.lseg_fields()),
+        start=start_date,
+        end=end_date,
     ).get_data(session=provider.session)
     if not response.is_success:
         raise RuntimeError(f"LSEG request failed: {response.errors}")
@@ -80,26 +52,23 @@ def fetch_option_data(
             values = dict(zip(headers, row, strict=True))
             raw_date = values["DATE"]
             if not isinstance(raw_date, str):
-                raise TypeError(f"Invalid raw_date format! Required `str` got {type(raw_date)}")
+                raise TypeError(
+                    f"Invalid raw_date format! Required `str` got {type(raw_date)}"
+                )
 
             date = Date.fromisoformat(raw_date)
-            if not start_date <= date <= end_date:
-                continue
             if values.get("IMP_VOLT") is None:
                 skipped_without_volatility += 1
                 continue
-            observation = RefData.model_validate(
-                {
-                    "date": date,
-                    "instrument_id": instrument_id,
-                    **{name: values.get(field) for field, name in LSEG_REF_DATA_FIELDS.items()},
-                }
-            )
 
-            volatility = observation.implied_volatility
-            if volatility is None or not isfinite(volatility):
-                skipped_without_volatility += 1
+            try:
+                observation = RefData.model_validate(
+                    {**values, "DATE": date, "instrument_id": instrument_id}
+                )
+            except ValidationError as error:
+                logger.warning(f"Invalid observation for {ric} on {date}: {error}")
                 continue
+
             observations.append(observation)
             retained_rics.add(ric)
 
@@ -126,20 +95,19 @@ def load_instrument_ids(product_name: str, maturity_date: Date) -> dict[str, UUI
     return result
 
 
-def ref_data_to_dataframe(
-    observations: Iterable[RefData],
-) -> pl.DataFrame:
-    records = [
-        {
-            **observation.to_db_row(),
-            "instrument_id": str(observation.instrument_id),
-        }
-        for observation in observations
-    ]
-
-    return pl.from_dicts(
-        records,
-        schema=RefData.polars_schema(),
+def write_ref_data_to_postgres(df: pl.DataFrame) -> None:
+    table = tables_registry.OptionReferenceData_Table
+    with PostgresProvider(adapter=PolarsAdapter()) as provider:
+        result = provider.insert_dataframe_into_table(
+            table,
+            df,
+            drop_unknown_columns=False,
+            conflict_columns=("instrument_id", "date"),
+            preserve_null_columns=df.columns,
+        )
+    logger.info(
+        f"Upserted {result.inserted:,} observations in {table.qualified_name}"
+        f"{result.rejected_rows} have been rejected"
     )
 
 
@@ -177,10 +145,7 @@ def main() -> None:
         return
 
     data = ref_data_to_dataframe(observations)
-    table = tables_registry.OptionReferenceData_Table
-    with PostgresProvider(adapter=PolarsAdapter()) as provider:
-        saved = write_option_table(provider, table, data, ("instrument_id", "date"))
-    logger.info(f"Upserted {saved:,} observations in {table.qualified_name}")
+    write_ref_data_to_postgres(data)
 
 
 if __name__ == "__main__":
