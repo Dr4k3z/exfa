@@ -1,86 +1,69 @@
 from argparse import ArgumentParser, Namespace
 from datetime import date as Date
+from itertools import batched
+from time import perf_counter
 from uuid import UUID
 
 import polars as pl
-from lseg.data.content import historical_pricing
 from pydantic import ValidationError
 
 from exfa.config import TradingCalendar, tables_registry
 from exfa.data_model import RefData, ref_data_to_dataframe
 from exfa.provider import LsegDataProvider, PolarsAdapter, PostgresProvider
-from exfa.provider.lseg_payload import iter_lseg_payloads
 from exfa.utils.dates import get_last_trading_day
 from exfa.utils.logger import logger
 
+DEFAULT_BATCH_SIZE = 100
+
 
 def fetch_option_data(
-    provider: LsegDataProvider[pl.DataFrame],
+    provider: LsegDataProvider,
     instrument_ids: dict[str, UUID],
     start_date: Date,
     end_date: Date,
 ) -> list[RefData]:
-    logger.info(
-        f"Fetching reference data for {len(instrument_ids)} instruments from {start_date} to {end_date}"
-    )
-
-    response = historical_pricing.summaries.Definition(
+    payloads = provider.request_historical_payloads(
         universe=list(instrument_ids),
-        fields=list(RefData.lseg_fields()),
-        start=start_date,
-        end=end_date,
-    ).get_data(session=provider.session)
-    if not response.is_success:
-        raise RuntimeError(f"LSEG request failed: {response.errors}")
+        fields=RefData.lseg_fields(),
+        start_date=start_date,
+        end_date=end_date,
+    )
 
     observations: list[RefData] = []
-    retained_rics: set[str] = set()
-    skipped_without_volatility = 0
+    rejected = 0
 
-    for payload in iter_lseg_payloads(response.data.raw):
-        if (status := payload.get("status")) is not None:
-            logger.warning(f"LSEG returned status: {status}")
-        if not payload.get("data"):
-            logger.warning(f"No data returned for {payload.get('universe')}")
-            continue
+    for payload in payloads:
+        instrument_id = instrument_ids[payload.ric]
 
-        ric = payload["universe"]["ric"]
-        instrument_id = instrument_ids[ric]
-
-        headers = [header["name"] for header in payload["headers"]]
-        for row in payload["data"]:
-            values = dict(zip(headers, row, strict=True))
-            raw_date = values["DATE"]
-            if not isinstance(raw_date, str):
-                raise TypeError(
-                    f"Invalid raw_date format! Required `str` got {type(raw_date)}"
-                )
-
-            date = Date.fromisoformat(raw_date)
-            if values.get("IMP_VOLT") is None:
-                skipped_without_volatility += 1
-                continue
-
+        for record in payload.iter_records():
             try:
                 observation = RefData.model_validate(
-                    {**values, "DATE": date, "instrument_id": instrument_id}
+                    {
+                        **record,
+                        "instrument_id": instrument_id,
+                    }
                 )
             except ValidationError as error:
-                logger.warning(f"Invalid observation for {ric} on {date}: {error}")
+                rejected += 1
+                logger.debug(f"Invalid observation for {payload.ric}: {error}")
                 continue
 
-            observations.append(observation)
-            retained_rics.add(ric)
+            if start_date <= observation.date <= end_date:
+                observations.append(observation)
 
     logger.info(
-        f"Kept {len(observations):,} observations with implied volatility "
-        f"for {len(retained_rics):,}/{len(instrument_ids):,} instruments. "
-        f"Skipped {skipped_without_volatility:,} dated rows without finite implied volatility."
+        f"Retrieved {len(observations):,} valid observations "
+        f"for {len(instrument_ids):,} requested instruments. "
+        f"Rejected {rejected:,} observations."
     )
+
     return observations
 
 
-def load_instrument_ids(product_name: str, maturity_date: Date) -> dict[str, UUID]:
+def load_instrument_ids(
+    product_name: str,
+    maturity_date: Date,
+) -> dict[str, UUID]:
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         product_ids = provider.find_products(product_name)
         maturity_ids = provider.find_maturities(
@@ -88,14 +71,15 @@ def load_instrument_ids(product_name: str, maturity_date: Date) -> dict[str, UUI
         )
         instruments = provider.get_instruments(maturity_ids=maturity_ids)
 
-    result: dict[str, UUID] = {}
     contracts = instruments.filter(pl.col("lseg_ric").is_not_null())
+    result: dict[str, UUID] = {}
     for ric, instrument_id in contracts.select("lseg_ric", "instrument_id").iter_rows():
         result[ric] = UUID(str(instrument_id))
+
     return result
 
 
-def write_ref_data_to_postgres(df: pl.DataFrame) -> None:
+def write_ref_data_to_postgres(df: pl.DataFrame) -> int:
     table = tables_registry.OptionReferenceData_Table
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         result = provider.insert_dataframe_into_table(
@@ -106,46 +90,119 @@ def write_ref_data_to_postgres(df: pl.DataFrame) -> None:
             preserve_null_columns=df.columns,
         )
     logger.info(
-        f"Upserted {result.inserted:,} observations in {table.qualified_name}"
-        f"{result.rejected_rows} have been rejected"
+        f"Upserted {result.inserted:,} observations "
+        f"in {table.qualified_name}. "
+        f"{len(result.rejected_rows):,} have been rejected."
     )
+    return result.inserted
+
+
+def process_option_batches(
+    provider: LsegDataProvider,
+    instrument_ids: dict[str, UUID],
+    start_date: Date,
+    end_date: Date,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> int:
+    num_batches = (len(instrument_ids) + batch_size - 1) // batch_size
+    batches = enumerate(batched(instrument_ids.items(), batch_size, strict=False), start=1)
+    saved = 0
+    for batch_id, batch in batches:
+        started = perf_counter()
+
+        logger.info(f"Processing batch {batch_id}/{num_batches} ({len(batch)} instruments)")
+
+        observations = fetch_option_data(
+            provider=provider,
+            instrument_ids=dict(batch),
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+        if not observations:
+            logger.warning(f"Batch {batch_id}/{num_batches}: no valid observations")
+            continue
+
+        data = ref_data_to_dataframe(observations)
+
+        inserted = write_ref_data_to_postgres(data)
+        saved += inserted
+
+        logger.info(
+            f"Completed batch {batch_id}/{num_batches}: "
+            f"{inserted:,} upserted observations "
+            f"in {perf_counter() - started:.2f} seconds"
+        )
+
+    return saved
 
 
 def parse_args() -> Namespace:
-    arg_parser = ArgumentParser()
-    arg_parser.add_argument("--product")
-    arg_parser.add_argument("--maturity-date", type=Date.fromisoformat)
-    arg_parser.add_argument("--start-date", type=Date.fromisoformat, default=None)
-    arg_parser.add_argument("--end-date", type=Date.fromisoformat, default=None)
-    return arg_parser.parse_args()
+    parser = ArgumentParser()
+
+    parser.add_argument("--product", type=str, required=True)
+    parser.add_argument("--maturity-date", type=Date.fromisoformat)
+    parser.add_argument("--start-date", type=Date.fromisoformat, default=None)
+    parser.add_argument("--end-date", type=Date.fromisoformat, default=None)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+
+    args = parser.parse_args()
+
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+
+    return args
 
 
 def main() -> None:
     args = parse_args()
+
+    args.maturity_date = None
+
+    started = perf_counter()
 
     start_date = (
         args.start_date
         if args.start_date is not None
         else get_last_trading_day(TradingCalendar.NASDAQ, n_last=2)
     )
+
     end_date = (
         args.end_date
         if args.end_date is not None
         else get_last_trading_day(TradingCalendar.NASDAQ, n_last=1)
     )
-
     instrument_ids = load_instrument_ids(args.product, args.maturity_date)
 
-    with LsegDataProvider(adapter=PolarsAdapter()) as provider:
-        observations = fetch_option_data(provider, instrument_ids, start_date, end_date)
-    if not observations:
+    if not instrument_ids:
         logger.warning(
-            f"No observations with implied volatility for time period {start_date} - {end_date}"
+            f"No instruments found for {args.product} with maturity {args.maturity_date}"
         )
         return
 
-    data = ref_data_to_dataframe(observations)
-    write_ref_data_to_postgres(data)
+    logger.info(
+        f"Fetching reference data for {len(instrument_ids):,} "
+        f"instruments from {start_date} to {end_date}. "
+        f"Batch size: {args.batch_size}. "
+    )
+
+    with LsegDataProvider() as provider:
+        saved = process_option_batches(
+            provider=provider,
+            instrument_ids=instrument_ids,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=args.batch_size,
+        )
+
+    elapsed = perf_counter() - started
+
+    logger.info(
+        f"Completed reference data ingestion: "
+        f"{saved:,} upserted observations "
+        f"in {elapsed:.2f} seconds "
+        f"({saved / elapsed:,.2f} observations/second)"
+    )
 
 
 if __name__ == "__main__":

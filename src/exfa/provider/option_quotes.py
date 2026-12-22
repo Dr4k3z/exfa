@@ -19,7 +19,7 @@ from exfa.data_model.utils import ExerciseType, OptionType
 from exfa.utils import logger
 
 from .adapters import PolarsAdapter
-from .lseg_provider import (
+from .lseg.lseg_provider import (
     LsegDataProvider,
     LsegSchemaError,
     PriceField,

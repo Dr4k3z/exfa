@@ -15,22 +15,20 @@ from typing import Any, Self, cast, overload
 
 import lseg.data as ld
 from lseg.data.content import fundamental_and_reference, historical_pricing, search
+from lseg.data.content.historical_pricing import Intervals
 from lseg.data.errors import EndpointError
 from lseg.data.session import Session
 lazy import pandas as pd
 
 from exfa.config import normalize_lseg_assets
 from exfa.data_model.products import Product
+from exfa.provider.adapters import Adapter, PandasAdapter
 from exfa.utils import log_method
 from exfa.utils.logger import logger
 
-from .adapters import Adapter, PandasAdapter
-
-
-class LsegSchemaError(ValueError):
-    """
-    Raised when LSEG returns data that violates the provider contract.
-    """
+from .content_layer import ContentDefinition, ContentExecutor, ContentResponse
+from .errors import LsegSchemaError
+from .payload import HistoricalPayload, Payload, ReferencePayload, SearchPayload, iter_payloads
 
 
 class PriceField(StrEnum):
@@ -98,11 +96,17 @@ class LsegDataProvider[T = pd.DataFrame]:
         config: LsegConfig | None = None,
         adapter: None = None,
         verbose: bool = False,
+        max_concurrency: int = 5,
     ) -> None: ...
 
     @overload
     def __init__(
-        self, config: LsegConfig | None = None, *, adapter: Adapter[T], verbose: bool = False
+        self,
+        config: LsegConfig | None = None,
+        *,
+        adapter: Adapter[T],
+        verbose: bool = False,
+        max_concurrency: int = 5,
     ) -> None: ...
 
     def __init__(
@@ -110,27 +114,13 @@ class LsegDataProvider[T = pd.DataFrame]:
         config: LsegConfig | None = None,
         adapter: Adapter[T] | None = None,
         verbose: bool = False,
+        max_concurrency: int = 5,
     ) -> None:
         self.config = config if config is not None else LsegConfig.from_env()
         self._session: Session | None = None
         self._adapter = adapter if adapter is not None else cast(Adapter[T], PandasAdapter())
+        self._executor = ContentExecutor(max_concurrency)
         self._verbose = verbose
-
-    def __enter__(self) -> Self:
-        return self.open()
-
-    def __exit__(self, *_exc_info: object) -> None:
-        self.close()
-
-    @property
-    def session(self) -> Session:
-        if self._session is None:
-            raise RuntimeError("Use the provider as a context manager or call open().")
-        return self._session
-
-    @property
-    def verbose(self) -> bool:
-        return self._verbose
 
     def open(self) -> Self:
         if self._session is None:
@@ -146,9 +136,154 @@ class LsegDataProvider[T = pd.DataFrame]:
             self._session.close()
             self._session = None
 
+    def __enter__(self) -> Self:
+        return self.open()
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self.open()
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        self.close()
+
+    @property
+    def session(self) -> Session:
+        if self._session is None:
+            raise RuntimeError("Use the provider as a context manager or call open().")
+        return self._session
+
+    @property
+    def verbose(self) -> bool:
+        return self._verbose
+
+    @staticmethod
+    def _parse_response[P: Payload](
+        response: ContentResponse, payload_type: type[P]
+    ) -> list[P]:
+        if not response.is_success:
+            raise EndpointError(message=f"LSEG request failed: {response.errors}")
+        if bool(response.errors):
+            if payload_type is not HistoricalPayload:
+                raise EndpointError(message=f"LSEG request failed: {response.errors}")
+            logger.warning(f"LSEG reported historical errors: {response.errors}")
+        return list(iter_payloads(response.data.raw, payload_type))
+
+    def get_data[P: Payload](
+        self, definition: ContentDefinition, payload_type: type[P]
+    ) -> list[P]:
+        response = self._executor.execute(definition, self.session)
+        return self._parse_response(response, payload_type)
+
+    async def get_data_async[P: Payload](
+        self, defintion: ContentDefinition, payload_type: type[P]
+    ) -> list[P]:
+        response = await self._executor.execute_async(defintion, self.session)
+        return self._parse_response(response, payload_type)
+
+    @staticmethod
+    def _historical_definition(
+        universe: Sequence[str],
+        start_date: Date,
+        end_date: Date,
+        fields: Sequence[str] | None = None,
+        interval: str = Intervals.DAILY,
+    ) -> ContentDefinition:
+        if fields is None:
+            return historical_pricing.summaries.Definition(
+                universe=list(universe),
+                interval=interval,
+                start=start_date,
+                end=end_date,
+            )
+        return historical_pricing.summaries.Definition(
+            universe=list(universe),
+            fields=list(fields),
+            interval=interval,
+            start=start_date,
+            end=end_date,
+        )
+
+    @staticmethod
+    def _reference_definition(
+        assets: str | Sequence[str],
+        fields: str | Sequence[str],
+        parameters: str | dict[str, Any] | None = None,
+    ) -> ContentDefinition:
+        if isinstance(parameters, str):
+            key, separator, value = parameters.partition("=")
+            if not separator or not key.strip():
+                raise ValueError("String parameters must contain a key=value pair")
+            parameters = {key.strip(): value.strip()}
+
+        return fundamental_and_reference.Definition(
+            universe=LsegDataProvider.normalize_asset_names(assets),
+            fields=[fields] if isinstance(fields, str) else list(fields),
+            parameters=parameters,
+        )
+
+    @staticmethod
+    def _search_definition() -> ContentDefinition:
+        # TODO
+        raise NotImplementedError()
+
     @staticmethod
     def normalize_asset_names(asset_names: str | Sequence[str]) -> list[str]:
         return normalize_lseg_assets(asset_names)
+
+    def request_historical_payloads(
+        self,
+        universe: Sequence[str],
+        start_date: Date,
+        end_date: Date,
+        fields: Sequence[str] | None = None,
+        interval: str = Intervals.DAILY,
+    ) -> list[HistoricalPayload]:
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
+        return self.get_data(definition, HistoricalPayload)
+
+    async def request_historical_payloads_async(
+        self,
+        universe: Sequence[str],
+        start_date: Date,
+        end_date: Date,
+        fields: Sequence[str] | None = None,
+        interval: str = Intervals.DAILY,
+    ) -> list[HistoricalPayload]:
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
+        return await self.get_data_async(definition, HistoricalPayload)
+
+    def request_reference_payloads(
+        self,
+        assets: str | Sequence[str],
+        fields: str | Sequence[str],
+        parameters: dict[str, object] | str | None = None,
+    ) -> list[ReferencePayload]:
+        definition = self._reference_definition(assets, fields, parameters)
+        return self.get_data(definition, ReferencePayload)
+
+    async def request_reference_payloads_async(
+        self,
+        assets: str | Sequence[str],
+        fields: str | Sequence[str],
+        parameters: dict[str, object] | str | None = None,
+    ) -> list[ReferencePayload]:
+        # TODO: Check concurrency strategy
+        definition = self._reference_definition(assets, fields, parameters)
+        return await self.get_data_async(definition, ReferencePayload)
+
+    def request_search_payloads(self) -> list[SearchPayload]:
+        # TODO
+        raise NotImplementedError()
+
+    async def request_search_payloads_async(self) -> list[SearchPayload]:
+        # TODO
+        raise NotImplementedError()
 
     def request_reference_data(
         self,
