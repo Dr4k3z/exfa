@@ -29,6 +29,7 @@ OptionReferenceData_Table = PostgresTable(
 RefPrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_underlying_prices"
 )
+EquityPrices_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="equity_prices")
 EquityTRBC_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="equity_trbc")
 EquityFundamentals_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_fundamentals"

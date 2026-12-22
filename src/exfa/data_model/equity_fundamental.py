@@ -3,7 +3,7 @@ from datetime import date as Date
 from typing import final, override
 from uuid import UUID
 
-from pydantic import FiniteFloat, PositiveInt
+from pydantic import ConfigDict, Field, FiniteFloat, PositiveInt
 lazy import polars as pl
 
 from .utils import DataModel, polars_dtype
@@ -11,14 +11,23 @@ from .utils import DataModel, polars_dtype
 
 @final
 class EquityFundamental(DataModel):
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+    )
+
     date: Date
     product_id: UUID
 
-    revenue: FiniteFloat | None = None
-    market_cap: FiniteFloat | None = None
-    shares_outstanding: PositiveInt | None = None
-    book_value: FiniteFloat | None = None
-    operating_cash_flow: FiniteFloat | None = None
+    revenue: FiniteFloat | None = Field(default=None, validation_alias="TR.TotalRevenue")
+    market_cap: FiniteFloat | None = Field(default=None, validation_alias="TR.CompanyMarketCap")
+    shares_outstanding: PositiveInt | None = Field(
+        default=None, validation_alias="TR.SharesOutstanding"
+    )
+    book_value: FiniteFloat | None = Field(default=None, validation_alias="TR.TotalEquity")
+    operating_cash_flow: FiniteFloat | None = Field(
+        default=None, validation_alias="TR.CashFromOperatingAct"
+    )
 
     @classmethod
     @override
@@ -26,12 +35,18 @@ class EquityFundamental(DataModel):
         return tuple(cls.model_fields)
 
     @classmethod
+    def lseg_fields(cls) -> tuple[str, ...]:
+        return tuple(
+            field.validation_alias
+            for field in cls.model_fields.values()
+            if isinstance(field.validation_alias, str)
+        )
+
+    @classmethod
     def polars_schema(cls) -> pl.Schema:
         return pl.Schema(
             {
-                name: polars_dtype(
-                    UUID if name == "product_id" else cls.model_fields[name].annotation
-                )
+                name: polars_dtype(cls.model_fields[name].annotation)
                 for name in cls.database_fields()
             }
         )

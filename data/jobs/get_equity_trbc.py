@@ -12,14 +12,6 @@ from exfa.data_model import EquityTRBC, equity_trbc_to_dataframe
 from exfa.provider import LsegDataProvider
 from exfa.utils import logger
 
-EQUITY_TRBC_FIELDS = {
-    "TR.HeadquartersCountry": "country_of_headquarters",
-    "TR.TRBCEconomicSector": "trbc_economic_sector_name",
-    "TR.TRBCBusinessSector": "trbc_business_sector_name",
-    "TR.TRBCIndustryGroup": "trbc_industry_group_name",
-    "TR.TRBCIndustry": "trbc_industry_name",
-}
-
 
 def normalize_reference_column(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.casefold())
@@ -46,7 +38,7 @@ def get_reference_value(record: Mapping[str, object], *aliases: str) -> object:
 def get_trbc(
     provider: LsegDataProvider[pl.DataFrame], product_ids: Mapping[str, UUID]
 ) -> list[EquityTRBC]:
-    payloads = provider.request_reference_payloads(list(product_ids), list(EQUITY_TRBC_FIELDS))
+    payloads = provider.request_reference_payloads(list(product_ids), EquityTRBC.lseg_fields())
     observations: dict[UUID, EquityTRBC] = {}
 
     for payload in payloads:
@@ -66,8 +58,9 @@ def get_trbc(
                     {
                         "product_id": product_id,
                         **{
-                            name: get_reference_value(values, field, name)
-                            for field, name in EQUITY_TRBC_FIELDS.items()
+                            alias: get_reference_value(values, alias, name)
+                            for name, field in EquityTRBC.model_fields.items()
+                            if isinstance(alias := field.validation_alias, str)
                         },
                     }
                 )

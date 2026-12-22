@@ -126,9 +126,7 @@ def get_equity_fundamentals(
         try:
             fundamentals.append(EquityFundamental.model_validate(record))
         except ValidationError as error:
-            logger.warning(
-                f"Skipping fundamentals for product {product_id} on {date}. {error}"
-            )
+            logger.warning(f"Skipping fundamentals for product {product_id} on {date}. {error}")
 
     return fundamentals
 
@@ -173,9 +171,7 @@ if __name__ == "__main__":
         product_ids = load_products(postgres_provider, args.products)
 
         with LsegDataProvider(adapter=PolarsAdapter()) as lseg_provider:
-            equity_trbc = get_equity_fundamentals(
-                lseg_provider, product_ids, start_date, end_date
-            )
+            equity_trbc = get_equity_fundamentals(lseg_provider, product_ids, start_date, end_date)
 
         df = equity_fundamental_to_dataframe(equity_trbc)
         result = postgres_provider.insert_dataframe_into_table(
