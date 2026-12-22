@@ -10,11 +10,11 @@ from .utils import DataModel, polars_dtype
 @final
 class EquityTRBC(DataModel):
     product_id: UUID
-    country_of_headquarters: str
-    trbc_economic_sector_name: str
-    trbc_business_sector_name: str
-    trbc_industry_group_name: str
-    trbc_industry_name: str
+    country_of_headquarters: str | None = None
+    trbc_economic_sector_name: str | None = None
+    trbc_business_sector_name: str | None = None
+    trbc_industry_group_name: str | None = None
+    trbc_industry_name: str | None = None
 
     @classmethod
     @override

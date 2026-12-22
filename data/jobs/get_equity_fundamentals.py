@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date as Date
 from uuid import UUID
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 lazy import polars as pl
 
 from exfa import PolarsAdapter, PostgresProvider
@@ -80,7 +80,10 @@ def get_equity_fundamentals(
                 if not isinstance(ric, str):
                     raise TypeError(f"Invalid underlying RIC: {ric!r}")
 
-                product_id = product_ids[ric]
+                product_id = product_ids.get(ric, None)
+                if product_id is None:
+                    logger.error(f"RIC {ric} doesn't match any UUID")
+                    continue
 
                 date_columns = [key for key in values if key.endswith("date")]
                 value_columns = [
@@ -95,7 +98,13 @@ def get_equity_fundamentals(
                 if value is None:
                     continue
 
-                date = _DATE_ADAPTER.validate_python(raw_date)
+                try:
+                    date = _DATE_ADAPTER.validate_python(raw_date)
+                except ValidationError as error:
+                    logger.warning(
+                        f"Skipping {field} for {ric} with invalid date {raw_date!r}. {error}"
+                    )
+                    continue
 
                 key = (product_id, date)
 
@@ -112,7 +121,16 @@ def get_equity_fundamentals(
 
                 observation[name] = value
 
-    return [EquityFundamental.model_validate(record) for _, record in sorted(observations.items())]
+    fundamentals: list[EquityFundamental] = []
+    for (product_id, date), record in sorted(observations.items()):
+        try:
+            fundamentals.append(EquityFundamental.model_validate(record))
+        except ValidationError as error:
+            logger.warning(
+                f"Skipping fundamentals for product {product_id} on {date}. {error}"
+            )
+
+    return fundamentals
 
 
 def load_products(
@@ -121,13 +139,16 @@ def load_products(
     product_ids = provider.find_products(names)
     products = provider.get_products(product_ids)
 
-    return {ric: UUID(product_id) for ric, product_id in products.select("product_id", "ric")}
+    return {
+        ric: UUID(product_id)
+        for product_id, ric in products.select("product_id", "underlying_ric").iter_rows()
+    }
 
 
 def parse_args() -> Namespace:
     parser = ArgumentParser()
 
-    parser.add_argument("--products", type=str)
+    parser.add_argument("--products", type=str, default=None)
     parser.add_argument("--start-date", type=Date.fromisoformat, default=None)
     parser.add_argument("--end-date", type=Date.fromisoformat, default=None)
 
@@ -152,13 +173,16 @@ if __name__ == "__main__":
         product_ids = load_products(postgres_provider, args.products)
 
         with LsegDataProvider(adapter=PolarsAdapter()) as lseg_provider:
-            equity_trbc = get_equity_fundamentals(lseg_provider, product_ids, start_date, end_date)
+            equity_trbc = get_equity_fundamentals(
+                lseg_provider, product_ids, start_date, end_date
+            )
 
         df = equity_fundamental_to_dataframe(equity_trbc)
         result = postgres_provider.insert_dataframe_into_table(
-            tables_registry.EquityClassification_Table, df
+            tables_registry.EquityFundamentals_Table,
+            df,
+            conflict_columns=("date", "product_id"),
         )
-
     if result.rejected_rows:
         logger.warning(f"{len(result.rejected_rows)} rejected")
     logger.info(f"Inserted {result.inserted} rows")

@@ -23,7 +23,7 @@ def read_data_from_postgres(provider: PostgresProvider[pl.DataFrame]) -> pl.Data
     """
     return provider.read_query(
         query,
-        tables=(tables_registry.RefPrices_Table, tables_registry.EquityClassification_Table),
+        tables=(tables_registry.RefPrices_Table, tables_registry.EquityTRBC_Table),
     )
 
 

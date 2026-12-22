@@ -56,7 +56,10 @@ def get_trbc(
             if not isinstance(ric, str):
                 raise TypeError(f"Invalid underlying RIC: {ric!r}")
 
-            product_id = product_ids[ric]
+            product_id = product_ids.get(ric, None)
+            if product_id is None:
+                logger.error(f"RIC {ric} doesn't match any UUID")
+                continue
 
             try:
                 observation = EquityTRBC.model_validate(
@@ -85,13 +88,16 @@ def load_products(
     product_ids = provider.find_products(names)
     products = provider.get_products(product_ids)
 
-    return {ric: UUID(product_id) for ric, product_id in products.select("product_id", "ric")}
+    return {
+        ric: UUID(product_id)
+        for product_id, ric in products.select("product_id", "underlying_ric").iter_rows()
+    }
 
 
 def parse_args() -> Namespace:
     parser = ArgumentParser()
 
-    parser.add_argument("--products", type=str)
+    parser.add_argument("--products", type=str, default=None)
 
     return parser.parse_args()
 
@@ -107,7 +113,7 @@ if __name__ == "__main__":
 
         df = equity_trbc_to_dataframe(equity_trbc)
         result = postgres_provider.insert_dataframe_into_table(
-            tables_registry.EquityClassification_Table, df
+            tables_registry.EquityTRBC_Table, df, conflict_columns=("product_id",)
         )
 
     if result.rejected_rows:

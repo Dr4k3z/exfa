@@ -1,3 +1,4 @@
+import warnings
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 
@@ -7,6 +8,9 @@ from exfa import LsegDataProvider, PolarsAdapter
 from exfa.config import normalize_lseg_assets, tables_registry
 from exfa.provider import PostgresProvider
 from exfa.utils.logger import logger
+
+warnings.deprecated("This script has been deprecated and will soon be removed")
+
 
 UNIVERSE_PATH = Path("data/EUROSTOXX.csv")
 
@@ -28,7 +32,7 @@ def main(assets: list[str] | None = None) -> None:
     with LsegDataProvider(adapter=PolarsAdapter(), verbose=True) as lseg:
         classifications = lseg.get_trbc(assets)
 
-    table = tables_registry.EquityClassification_Table
+    table = tables_registry.EquityTRBC_Table
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
         result = postgres.insert_dataframe_into_table(
             table,

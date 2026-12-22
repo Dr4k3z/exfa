@@ -12,7 +12,6 @@ from lseg.data.content import historical_pricing
 from lseg.data.content.ipa import financial_contracts
 from lseg.data.errors import LDError
 
-from exfa.config import PostgresTable, tables_registry
 from exfa.data_model.instruments import Instrument
 from exfa.data_model.maturities import Maturity
 from exfa.data_model.utils import ExerciseType, OptionType
@@ -30,7 +29,6 @@ from .lseg.lseg_provider import (
     parse_raw_table,
     rename_columns,
 )
-from .postgres_provider import PostgresProvider
 
 OPTION_PRICE_FIELDS = {"TR.CLOSEPRICE": "close", "TR.BIDPRICE": "bid", "TR.ASKPRICE": "ask"}
 OPTION_CLOSE_FIELDS = {"TR.CLOSEPRICE": "close"}
@@ -410,54 +408,6 @@ def pull_option_prices(
             "LSEG returned multiple daily observations for an option contract"
         )
     return observations.sort("date", "instrument_id", "ric")
-
-
-def write_option_table(
-    postgres: PostgresProvider[pl.DataFrame],
-    table: PostgresTable,
-    frame: pl.DataFrame,
-    keys: Sequence[str],
-    *,
-    immutable_columns: Sequence[str] = (),
-) -> int:
-    """
-    Upsert one dataset and require every row to pass PostgreSQL validation.
-    """
-
-    result = postgres.insert_dataframe_into_table(
-        table,
-        frame,
-        drop_unknown_columns=False,
-        conflict_columns=keys,
-        preserve_null_columns=frame.columns,
-        immutable_columns=immutable_columns,
-    )
-    if result.rejected_rows:
-        raise ValueError(
-            f"{table.qualified_name}: {len(result.rejected_rows):,} rejected rows "
-            f"(first five: {result.rejected_rows[:5]})"
-        )
-    return result.inserted
-
-
-def write_option_reference_prices(
-    postgres: PostgresProvider[pl.DataFrame], prices: pl.DataFrame
-) -> int:
-    """
-    Write finite positive option closes to the instrument's reference-price series.
-    """
-
-    closes = prices.filter(pl.col("close").is_finite() & (pl.col("close") > 0)).select(
-        "date", "instrument_id", pl.col("close").alias("ref_price")
-    )
-    if closes.is_empty():
-        return 0
-    return write_option_table(
-        postgres,
-        tables_registry.OptionReferencePrices_Table,
-        closes,
-        ("date", "instrument_id"),
-    )
 
 
 def reconcile_catalog_ids(

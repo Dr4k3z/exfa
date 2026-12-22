@@ -160,7 +160,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         return self._verbose
 
     @staticmethod
-    def _parse_response[P: Payload](response: ContentResponse, payload_type: type[P]) -> list[P]:
+    def _parse_response[P: Payload](
+        response: ContentResponse, payload_type: type[P]
+    ) -> list[P]:
         if not response.is_success:
             raise EndpointError(message=f"LSEG request failed: {response.errors}")
         if bool(response.errors):
@@ -169,7 +171,9 @@ class LsegDataProvider[T = pd.DataFrame]:
             logger.warning(f"LSEG reported historical errors: {response.errors}")
         return list(iter_payloads(response.data.raw, payload_type))
 
-    def get_data[P: Payload](self, definition: ContentDefinition, payload_type: type[P]) -> list[P]:
+    def get_data[P: Payload](
+        self, definition: ContentDefinition, payload_type: type[P]
+    ) -> list[P]:
         response = self._executor.execute(definition, self.session)
         return self._parse_response(response, payload_type)
 
@@ -237,7 +241,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         fields: Sequence[str] | None = None,
         interval: str = Intervals.DAILY,
     ) -> list[HistoricalPayload]:
-        definition = self._historical_definition(universe, start_date, end_date, fields, interval)
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
         return self.get_data(definition, HistoricalPayload)
 
     async def request_historical_payloads_async(
@@ -248,7 +254,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         fields: Sequence[str] | None = None,
         interval: str = Intervals.DAILY,
     ) -> list[HistoricalPayload]:
-        definition = self._historical_definition(universe, start_date, end_date, fields, interval)
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
         return await self.get_data_async(definition, HistoricalPayload)
 
     def request_reference_payloads(
@@ -334,7 +342,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                 top=10_000,
             ).get_data(session=self.session)
             if not response.is_success or response.errors:
-                raise EndpointError(message=f"LSEG underlying search failed: {response.errors}")
+                raise EndpointError(
+                    message=f"LSEG underlying search failed: {response.errors}"
+                )
 
             raw = response.data.raw
             if not isinstance(raw, Mapping):
@@ -432,7 +442,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                 # Bisect on an observed expiry when Search's result window fills.
                 if upper == lower or lower == Date.max:
                     contracts.extend(
-                        self._request_option_strike_windows(search_ric, lower, fields, window_limit)
+                        self._request_option_strike_windows(
+                            search_ric, lower, fields, window_limit
+                        )
                     )
                     continue
                 midpoint = parse_date(hits[len(hits) // 2].get("ExpiryDate"))
@@ -672,7 +684,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         )
         if "asset" not in table:
             raise LsegSchemaError("Reference data must identify the asset")
-        positions = sorted(range(len(table["asset"])), key=lambda row: str(table["asset"][row]))
+        positions = sorted(
+            range(len(table["asset"])), key=lambda row: str(table["asset"][row])
+        )
         return self._adapter.shape_raw_data(
             {name: [values[row] for row in positions] for name, values in table.items()}
         )
@@ -723,7 +737,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                         unsupported.add(match[1])
                     else:
                         if unsupported:
-                            logger.warning(f"LSEG {field} unavailable for {sorted(unsupported)}")
+                            logger.warning(
+                                f"LSEG {field} unavailable for {sorted(unsupported)}"
+                            )
                             remaining = [ric for ric in remaining if ric not in unsupported]
                             if remaining:
                                 continue
@@ -901,7 +917,9 @@ def normalize_reference_timeseries(
     """
 
     table = rename_columns(table, {}, normalize=True)
-    asset = next((column for column in table if column in {"asset", "instrument", "ric"}), None)
+    asset = next(
+        (column for column in table if column in {"asset", "instrument", "ric"}), None
+    )
     dates = [column for column in table if column == "date" or column.endswith("_date")]
     values = [column for column in table if column != asset and column not in dates]
     if asset is None or len(dates) != 1 or len(values) != 1:

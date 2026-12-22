@@ -22,21 +22,14 @@ class PostgresTable:
 
 Products_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="products")
 Maturities_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="maturities")
-Instruments_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="instruments"
-)
-OptionReferencePrices_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="ref_prices"
-)
+Instruments_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="instruments")
 OptionReferenceData_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_data"
 )
 RefPrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_underlying_prices"
 )
-EquityClassification_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="equity_classification"
-)
-ValueFundamentals_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="value_fundamentals"
+EquityTRBC_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, base="equity_trbc")
+EquityFundamentals_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="equity_fundamentals"
 )

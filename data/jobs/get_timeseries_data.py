@@ -1,3 +1,4 @@
+import warnings
 from argparse import ArgumentParser, Namespace
 from datetime import date as Date
 from pathlib import Path
@@ -8,6 +9,10 @@ from exfa import LsegDataProvider, PolarsAdapter, PriceField
 from exfa.config import PostgresTable, normalize_lseg_assets, tables_registry
 from exfa.provider import PostgresProvider
 from exfa.utils import get_last_business_date, logger
+
+warnings.deprecated(
+    "This script has been (partially) deprecated, equity time series data still hasn't been replaced but will soon be"
+)
 
 PRICE_FIELDS = (
     PriceField.CLOSE,
@@ -75,7 +80,7 @@ def pull_timeseries_data(
 
     return {
         tables_registry.RefPrices_Table: market_data,
-        tables_registry.ValueFundamentals_Table: shares_outstanding.join(
+        tables_registry.EquityFundamentals_Table: shares_outstanding.join(
             value_fundamentals, on=["date", "asset"], how="full", coalesce=True, validate="1:1"
         ),
     }

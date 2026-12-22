@@ -434,11 +434,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             return [identifier for (identifier,) in cursor.fetchall()]
 
     @log_method
-    def get_equity_classifications(self, assets: str | Sequence[str] | None = None) -> T:
+    def get_equity_trbc(self, assets: str | Sequence[str] | None = None) -> T:
         """
         Read current equity classifications for the selected assets.
         """
-
+        # TODO: change the query
         warnings.deprecated("This function has been deprecated")
 
         params = {"assets": normalize_lseg_assets(assets) if assets is not None else None}
@@ -448,9 +448,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
             ORDER BY asset
         """
-        return self.read_query(
-            query, params, tables=(tables_registry.EquityClassification_Table,)
-        )
+        return self.read_query(query, params, tables=(tables_registry.EquityTRBC_Table,))
 
     @log_method
     def get_value_fundamentals(
@@ -481,7 +479,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return self.read_query(
             query,
             params,
-            tables=(tables_registry.ValueFundamentals_Table,),
+            tables=(tables_registry.EquityFundamentals_Table,),
             index=("date", "asset"),
         )
 
