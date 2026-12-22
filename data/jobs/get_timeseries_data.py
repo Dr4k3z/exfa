@@ -79,7 +79,7 @@ def pull_timeseries_data(
     )
 
     return {
-        tables_registry.RefPrices_Table: market_data,
+        tables_registry.EquityPrices_Table: market_data,
         tables_registry.EquityFundamentals_Table: shares_outstanding.join(
             value_fundamentals, on=["date", "asset"], how="full", coalesce=True, validate="1:1"
         ),

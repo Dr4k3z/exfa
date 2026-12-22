@@ -794,7 +794,7 @@ class LsegDataProvider[T = pd.DataFrame]:
                 "TR.CompanyMarketCap": "market_cap",
                 "TR.Revenue": "revenue",
                 "TR.TotalEquity": "book_value",
-                "TR.CashFromOperatingActivities": "operating_cash_flow",
+                "TR.CashFromOperatingAct": "operating_cash_flow",
             },
             start_date,
             end_date,

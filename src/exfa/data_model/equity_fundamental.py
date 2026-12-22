@@ -19,8 +19,10 @@ class EquityFundamental(DataModel):
     date: Date
     product_id: UUID
 
-    revenue: FiniteFloat | None = Field(default=None, validation_alias="TR.TotalRevenue")
-    market_cap: FiniteFloat | None = Field(default=None, validation_alias="TR.CompanyMarketCap")
+    revenue: FiniteFloat | None = Field(default=None, validation_alias="TR.Revenue")
+    market_cap: FiniteFloat | None = Field(
+        default=None, validation_alias="TR.CompanyMarketCap"
+    )
     shares_outstanding: PositiveInt | None = Field(
         default=None, validation_alias="TR.SharesOutstanding"
     )

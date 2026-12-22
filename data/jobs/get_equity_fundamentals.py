@@ -2,8 +2,10 @@ import re
 from argparse import ArgumentParser, Namespace
 from collections.abc import Mapping, Sequence
 from datetime import date as Date
+from time import sleep
 from uuid import UUID
 
+from lseg.data.errors import LDError
 from pydantic import TypeAdapter, ValidationError
 lazy import polars as pl
 
@@ -11,15 +13,8 @@ from exfa import PolarsAdapter, PostgresProvider
 from exfa.config import TradingCalendar, tables_registry
 from exfa.data_model import EquityFundamental, equity_fundamental_to_dataframe
 from exfa.provider import LsegDataProvider
+from exfa.provider.lseg import ReferencePayload
 from exfa.utils import get_last_trading_day, logger
-
-EQUITY_FUNDAMENTAL_FIELDS = {
-    "TR.Revenue": "revenue",
-    "TR.CompanyMarketCap": "market_cap",
-    "TR.SharesOutstanding": "shares_outstanding",
-    "TR.TotalEquity": "book_value",
-    "TR.CashFromOperatingActivities": "operating_cash_flow",
-}
 
 _DATE_ADAPTER = TypeAdapter(Date)
 
@@ -46,6 +41,26 @@ def get_reference_value(record: Mapping[str, object], *aliases: str) -> object:
     raise ValueError(f"None of the columns {aliases} found in reference record: {record}")
 
 
+def request_fundamental_payloads(
+    provider: LsegDataProvider[pl.DataFrame],
+    assets: Sequence[str],
+    field: str,
+    parameters: dict[str, object],
+) -> list[ReferencePayload]:
+    fields = [f"{field}.date", field]
+    try:
+        return provider.request_reference_payloads(assets, fields, parameters)
+    except LDError as error:
+        if error.code != 400 or not (error.message or "").startswith(
+            "Backend error. 400 Bad Request"
+        ):
+            raise
+        logger.warning(f"LSEG backend rejected {field}. Retrying once.")
+        sleep(1)
+
+    return provider.request_reference_payloads(assets, fields, parameters)
+
+
 def get_equity_fundamentals(
     provider: LsegDataProvider[pl.DataFrame],
     product_ids: Mapping[str, UUID],
@@ -65,12 +80,8 @@ def get_equity_fundamentals(
 
     observations: dict[tuple[UUID, Date], dict[str, object]] = {}
 
-    for field, name in EQUITY_FUNDAMENTAL_FIELDS.items():
-        payloads = provider.request_reference_payloads(
-            assets=list(product_ids),
-            fields=[f"{field}.date", field],
-            parameters=parameters,
-        )
+    for field in EquityFundamental.lseg_fields():
+        payloads = request_fundamental_payloads(provider, list(product_ids), field, parameters)
 
         for payload in payloads:
             for record in payload.iter_records():
@@ -116,17 +127,19 @@ def get_equity_fundamentals(
                     },
                 )
 
-                if name in observation and observation[name] != value:
-                    raise ValueError(f"Conflicting {name} values for {ric} on {date}")
+                if field in observation and observation[field] != value:
+                    raise ValueError(f"Conflicting {field} values for {ric} on {date}")
 
-                observation[name] = value
+                observation[field] = value
 
     fundamentals: list[EquityFundamental] = []
     for (product_id, date), record in sorted(observations.items()):
         try:
             fundamentals.append(EquityFundamental.model_validate(record))
         except ValidationError as error:
-            logger.warning(f"Skipping fundamentals for product {product_id} on {date}. {error}")
+            logger.warning(
+                f"Skipping fundamentals for product {product_id} on {date}. {error}"
+            )
 
     return fundamentals
 
@@ -171,7 +184,9 @@ if __name__ == "__main__":
         product_ids = load_products(postgres_provider, args.products)
 
         with LsegDataProvider(adapter=PolarsAdapter()) as lseg_provider:
-            equity_trbc = get_equity_fundamentals(lseg_provider, product_ids, start_date, end_date)
+            equity_trbc = get_equity_fundamentals(
+                lseg_provider, product_ids, start_date, end_date
+            )
 
         df = equity_fundamental_to_dataframe(equity_trbc)
         result = postgres_provider.insert_dataframe_into_table(
