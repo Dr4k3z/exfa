@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, final, override
+from collections.abc import Mapping
+from typing import Annotated, Any, final, override
 from uuid import UUID
 
 from pydantic import Field, StringConstraints
@@ -45,6 +46,16 @@ class Product(DataModel):
         active_ric = underlying_ric.partition("^")[0]
         root, _, _ = active_ric.rpartition(".")
         return cls(name=root or active_ric, underlying_ric=underlying_ric)
+
+    @classmethod
+    def from_db_row(cls, row: Mapping[str, object]) -> Product:
+        """
+        Restore a trusted PostgreSQL row and decode its UUID from the dataframe.
+        """
+
+        values: dict[str, Any] = dict(row)
+        values["product_id"] = UUID(str(row["product_id"]))
+        return cls.model_construct(**values)
 
     @classmethod
     @override

@@ -99,15 +99,16 @@ def parse_args() -> Namespace:
 
 def main() -> None:
     args = parse_args()
+
+    args.product = "SNDK"
+
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_ids = (
-            postgres.find_products(args.product) if args.product is not None else None
-        )
+        product_ids = postgres.find_products(args.product) if args.product is not None else None
         if product_ids == []:
             logger.warning(f"No stored product named {args.product!r}")
             return
         products = [
-            Product.model_validate(row)
+            Product.from_db_row(row)
             for row in postgres.get_products(product_ids).iter_rows(named=True)
         ]
         maturities = load_maturities(products, Date.today(), args.max_maturities)

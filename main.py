@@ -50,15 +50,23 @@ if __name__ == "__main__":
     sm_df = mkt_df.select("asset", "country", "industry").unique()
 
     factors = [
-        MomentumFactor(name="mom_21d", window=21, impute=True, winsorize=True, standardize=True),
-        MomentumFactor(name="mom_126d", window=126, impute=True, winsorize=True, standardize=True),
-        MomentumFactor(name="mom_252d", window=252, impute=True, winsorize=True, standardize=True),
+        MomentumFactor(
+            name="mom_21d", window=21, impute=True, winsorize=True, standardize=True
+        ),
+        MomentumFactor(
+            name="mom_126d", window=126, impute=True, winsorize=True, standardize=True
+        ),
+        MomentumFactor(
+            name="mom_252d", window=252, impute=True, winsorize=True, standardize=True
+        ),
         CountryFactor(column="country"),
         SectorFactor(sector_col="industry"),
         InterceptFactor(),
     ]
     history = max(factor.window for factor in factors if isinstance(factor, MomentumFactor))
-    prices = mkt_df.pivot(on="date", index="asset", values="price", sort_columns=True).sort("asset")
+    prices = mkt_df.pivot(on="date", index="asset", values="price", sort_columns=True).sort(
+        "asset"
+    )
     price_values = prices.drop("asset").to_numpy()
     valid_prices = np.isfinite(price_values) & (price_values > 0)
     eligible_assets = valid_prices.sum(axis=1) >= history + 2

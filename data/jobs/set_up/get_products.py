@@ -3,12 +3,34 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
 
-import polars as pl
+lazy import polars as pl
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
 from exfa.data_model import Product
 from exfa.utils import logger
+
+
+def resolve_products_from_lseg(
+    provider: LsegDataProvider[pl.DataFrame], rics: Sequence[str]
+) -> list[Product]:
+    products = provider.enrich_products(
+        [
+            Product.from_underlying_ric(ric)
+            for ric in dict.fromkeys(name.strip() for name in rics)
+        ]
+    )
+    missing = [
+        product.underlying_ric
+        for product in products
+        if all(
+            getattr(product, name) is None
+            for name in ("market_venue", "asset_type", "underlying_currency")
+        )
+    ]
+    if missing:
+        logger.error(f"LSEG returned no product metadata for {len(missing)} RICs")
+    return products
 
 
 def load_products(rics: Sequence[str]) -> list[Product]:

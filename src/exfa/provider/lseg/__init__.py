@@ -1,6 +1,5 @@
 from .errors import LsegSchemaError
 from .lseg_provider import (
-    DEFAULT_PRICE_FIELDS,
     LsegConfig,
     LsegDataProvider,
     PriceField,
@@ -13,7 +12,6 @@ from .payload import (
 )
 
 __all__ = [
-    "DEFAULT_PRICE_FIELDS",
     "HistoricalPayload",
     "LsegConfig",
     "LsegDataProvider",
