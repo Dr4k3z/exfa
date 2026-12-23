@@ -3,7 +3,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import date as Date
 from decimal import Decimal
-from typing import Annotated, Literal, get_args
+from types import UnionType
+from typing import Annotated, Literal, get_args, get_origin
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import polars as pl
@@ -56,13 +57,14 @@ PYTHON_TO_POLARS: dict[object, pl.DataType] = {
 
 
 def polars_dtype(annotation: object) -> pl.DataType:
-    args = get_args(annotation)
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return polars_dtype(get_args(annotation)[0])
 
-    if type(None) in args:
-        non_null = tuple(arg for arg in args if arg is not type(None))
-
-        if len(non_null) == 1:
-            annotation = non_null[0]
+    if origin is UnionType:
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            return polars_dtype(next(arg for arg in args if arg is not type(None)))
 
     if annotation not in PYTHON_TO_POLARS:
         raise TypeError(f"Unsupported annotation: {annotation}")

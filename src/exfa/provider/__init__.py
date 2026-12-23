@@ -1,6 +1,5 @@
 from .adapters import Adapter, PandasAdapter, PolarsAdapter
 from .lseg import (
-    DEFAULT_PRICE_FIELDS,
     HistoricalPayload,
     LsegConfig,
     LsegDataProvider,
@@ -12,7 +11,6 @@ from .lseg import (
 from .postgres_provider import PostgresConfig, PostgresProvider
 
 __all__ = [
-    "DEFAULT_PRICE_FIELDS",
     "Adapter",
     "HistoricalPayload",
     "LsegConfig",

@@ -60,10 +60,7 @@ def fetch_option_data(
     return observations
 
 
-def load_instrument_ids(
-    product_name: str,
-    maturity_date: Date,
-) -> dict[str, UUID]:
+def load_instrument_ids(product_name: str, maturity_date: Date) -> dict[str, UUID]:
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         product_ids = provider.find_products(product_name)
         maturity_ids = provider.find_maturities(

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date as Date
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 import polars as pl
@@ -11,11 +12,51 @@ from psycopg import sql
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
 from exfa.data_model import Instrument, Maturity, Product
-from exfa.provider.option_quotes import (
-    enrich_option_exercise_styles,
-    parse_listed_instrument,
+from exfa.provider.lseg import LsegSchemaError
+from exfa.provider.lseg.lseg_provider import (
+    parse_date,
+    parse_exercise_type,
+    parse_option_type,
 )
 from exfa.utils import logger
+
+
+def parse_listed_instrument(
+    maturity: Maturity, hit: Mapping[str, object]
+) -> Instrument | None:
+    """
+    Validate an eligible option quote against its stored maturity and exercise type.
+    """
+
+    side = parse_option_type(hit.get("CallPutOption"))
+    if side is None:
+        return None
+    ric = hit.get("RIC")
+    expiry = parse_date(hit.get("ExpiryDate"))
+    if not isinstance(ric, str) or not ric.strip() or expiry is None:
+        raise LsegSchemaError(f"Invalid option contract for {maturity.product.name}: {hit!r}")
+    if expiry.date() != maturity.maturity_date:
+        raise LsegSchemaError(f"Unexpected expiry for option {ric}: {expiry.date()}")
+    try:
+        strike = Decimal(str(hit.get("StrikePrice")))
+    except InvalidOperation as error:
+        raise LsegSchemaError(
+            f"Invalid option strike for {ric}: {hit.get('StrikePrice')!r}"
+        ) from error
+    if strike.is_finite() and strike.is_zero():
+        return None
+    exercise_type = parse_exercise_type(hit.get("ExerciseStyle", hit.get("ContractType")))
+    if exercise_type is None:
+        return None
+    currency = hit.get("Currency")
+    return Instrument(
+        maturity=maturity,
+        strike=strike,
+        option_type=side,
+        exercise_type=exercise_type,
+        currency=(currency.strip() or None) if isinstance(currency, str) else None,
+        lseg_ric=ric,
+    )
 
 
 def build_instruments(
@@ -63,7 +104,7 @@ def load_instruments(
                 expiry = maturity.maturity_date
                 hits = provider.request_option_contracts(ric, expiry, expiry, exact_rics=True)
                 selected = build_instruments(
-                    maturity, enrich_option_exercise_styles(provider, hits[ric]), max_strikes
+                    maturity, provider.enrich_option_exercise_styles(hits[ric]), max_strikes
                 )
                 if not selected:
                     logger.warning(f"No eligible option contracts for {ric} on {expiry}")
@@ -145,13 +186,13 @@ def main() -> None:
             logger.info("No matching maturities need instruments")
             return
         products = {
-            row["product_id"]: Product.model_validate(row)
+            row["product_id"]: Product.from_db_row(row)
             for row in postgres.get_products(
                 [UUID(value) for value in maturity_rows["product_id"].unique()]
             ).iter_rows(named=True)
         }
         maturities = [
-            Maturity(
+            Maturity.model_construct(
                 maturity_id=UUID(row["maturity_id"]),
                 product=products[row["product_id"]],
                 maturity_date=row["maturity_date"],

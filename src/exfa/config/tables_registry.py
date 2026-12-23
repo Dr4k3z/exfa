@@ -25,18 +25,16 @@ Maturities_Table = PostgresTable(database=Database.EXFA, schema=Schema.LSEG, bas
 Instruments_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="instruments"
 )
-OptionReferencePrices_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="ref_prices"
-)
 OptionReferenceData_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_data"
 )
-RefPrices_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="ref_underlying_prices"
+
+EquityPrices_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="equity_prices"
 )
-EquityClassification_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="equity_classification"
+EquityTRBC_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="equity_trbc"
 )
-ValueFundamentals_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.LSEG, base="value_fundamentals"
+EquityFundamentals_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="equity_fundamentals"
 )
