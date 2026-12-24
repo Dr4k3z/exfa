@@ -738,3 +738,44 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         }
 
         return self.read_query(query, params)
+
+    @log_method
+    def get_vols_grid(self, product_ids: UUID | Sequence[UUID], ref_date: Date) -> T:
+        query = sql.SQL("""
+            SELECT
+                i.instrument_id,
+                m.maturity_date,
+                i.strike,
+                i.option_type,
+                r.implied_volatility
+            FROM {} AS r
+            JOIN {} AS i
+                ON r.instrument_id = i.instrument_id
+            JOIN {} AS m
+                ON i.maturity_id = m.maturity_id
+            JOIN {} AS p
+                ON m.product_id = p.product_id
+            WHERE p.product_id = ANY(%(ids)s::uuid[])
+                AND r.date = %(ref_date)s
+                AND m.maturity_date > %(ref_date)s
+                AND r.implied_volatility IS NOT NULL
+                AND r.implied_volatility > 0
+                AND r.implied_volatility < 'Infinity'
+            ORDER BY
+                p.product_id,
+                m.maturity_date,
+                i.strike,
+                i.option_type
+        """).format(
+            tables_registry.OptionReferenceData_Table.identifier,
+            tables_registry.Instruments_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
+            tables_registry.Products_Table.identifier,
+        )
+
+        params = {
+            "ids": self.normalize_filter(product_ids, UUID),
+            "ref_date": ref_date,
+        }
+
+        return self.read_query(query, params)
