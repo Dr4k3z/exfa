@@ -147,7 +147,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         return self._verbose
 
     @staticmethod
-    def _parse_response[P: Payload](response: ContentResponse, payload_type: type[P]) -> list[P]:
+    def _parse_response[P: Payload](
+        response: ContentResponse, payload_type: type[P]
+    ) -> list[P]:
         if not response.is_success:
             raise EndpointError(message=f"LSEG request failed: {response.errors}")
         if bool(response.errors):
@@ -164,7 +166,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                 raise LsegSchemaError("Invalid LSEG search response") from error
         return list(iter_payloads(raw, payload_type))
 
-    def get_data[P: Payload](self, definition: ContentDefinition, payload_type: type[P]) -> list[P]:
+    def get_data[P: Payload](
+        self, definition: ContentDefinition, payload_type: type[P]
+    ) -> list[P]:
         response = self._executor.execute(definition, self.session)
         return self._parse_response(response, payload_type)
 
@@ -249,7 +253,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         fields: Sequence[str] | None = None,
         interval: str = Intervals.DAILY,
     ) -> list[HistoricalPayload]:
-        definition = self._historical_definition(universe, start_date, end_date, fields, interval)
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
         return self.get_data(definition, HistoricalPayload)
 
     async def request_historical_payloads_async(
@@ -260,7 +266,9 @@ class LsegDataProvider[T = pd.DataFrame]:
         fields: Sequence[str] | None = None,
         interval: str = Intervals.DAILY,
     ) -> list[HistoricalPayload]:
-        definition = self._historical_definition(universe, start_date, end_date, fields, interval)
+        definition = self._historical_definition(
+            universe, start_date, end_date, fields, interval
+        )
         return await self.get_data_async(definition, HistoricalPayload)
 
     def request_reference_payloads(
@@ -396,13 +404,18 @@ class LsegDataProvider[T = pd.DataFrame]:
                     fields=["InstrumentCode", "ExerciseStyle"],
                 ).get_data(session=self.session)
                 if not response.is_success:
-                    logger.warning(f"LSEG exercise-style request failed for {len(batch):,} RICs")
+                    logger.warning(
+                        f"LSEG exercise-style request failed for {len(batch):,} RICs"
+                    )
                     continue
                 table = rename_columns(parse_raw_table(response.data.raw), {}, normalize=True)
                 for ric, value in zip(
                     table["instrument_code"], table["exercise_style"], strict=True
                 ):
-                    if isinstance(ric, str) and (style := parse_exercise_type(value)) is not None:
+                    if (
+                        isinstance(ric, str)
+                        and (style := parse_exercise_type(value)) is not None
+                    ):
                         styles[ric] = style
             except LDError as error:
                 logger.warning(
@@ -462,7 +475,9 @@ class LsegDataProvider[T = pd.DataFrame]:
                 # Bisect on an observed expiry when Search's result window fills.
                 if upper == lower or lower == Date.max:
                     contracts.extend(
-                        self._request_option_strike_windows(search_ric, lower, fields, window_limit)
+                        self._request_option_strike_windows(
+                            search_ric, lower, fields, window_limit
+                        )
                     )
                     continue
                 midpoint = parse_date(hits[len(hits) // 2].get("ExpiryDate"))
@@ -625,7 +640,9 @@ class LsegDataProvider[T = pd.DataFrame]:
     def get_index_components(self, index_ric: str = "0#.SPX") -> list[str]:
         payloads = self.request_reference_payloads(index_ric, "TR.RIC")
         return [
-            str(record["Instrument"]) for payload in payloads for record in payload.iter_records()
+            str(record["Instrument"])
+            for payload in payloads
+            for record in payload.iter_records()
         ]
 
 

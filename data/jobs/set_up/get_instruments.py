@@ -3,15 +3,19 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Mapping, Sequence
 from datetime import date as Date
+from datetime import timedelta as TimeDelta
 from decimal import Decimal, InvalidOperation
+from itertools import batched
 from uuid import UUID
 
 import polars as pl
+from lseg.data.errors import LDError
 from psycopg import sql
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
 from exfa.data_model import Instrument, Maturity, Product
+from exfa.data_model.utils import OptionType
 from exfa.provider.lseg import LsegSchemaError
 from exfa.provider.lseg.lseg_provider import (
     parse_date,
@@ -19,6 +23,10 @@ from exfa.provider.lseg.lseg_provider import (
     parse_option_type,
 )
 from exfa.utils import logger
+from exfa.utils.dates import compute_us_monthly_expiry
+
+ARCHIVE_FIELDS = ("TRDPRC_1", "THEO_VALUE", "IMP_VOLT")
+ARCHIVE_UNIVERSE_NOT_FOUND = "TS.Interday.UserRequestError.70005"
 
 
 def parse_listed_instrument(
@@ -80,14 +88,102 @@ def build_instruments(
     return [item for _, item in instruments.values() if item.strike in strikes]
 
 
+def format_archived_opra_ric(
+    root: str, expiry: Date, strike: Decimal, side: OptionType
+) -> str:
+    """
+    Format a standard expired OPRA option with a strike below 10,000.
+    """
+
+    month = "ABCDEFGHIJKL"[expiry.month - 1]
+    listing_month = month if side == "C" else "MNOPQRSTUVWX"[expiry.month - 1]
+    strike_scale = 100 if strike < 1000 else 10
+    scaled_strike = strike * strike_scale
+    if not 0 < strike < 10_000 or scaled_strike != scaled_strike.to_integral_value():
+        raise ValueError(f"Strike {strike} cannot be encoded with five OPRA strike digits")
+    if strike >= 1000:
+        listing_month = listing_month.lower()
+    year = expiry.year % 100
+    return (
+        f"{root}{listing_month}{expiry.day:02d}{year:02d}"
+        f"{int(scaled_strike):05d}.U^{month}{year:02d}"
+    )
+
+
+def load_archived_instruments(
+    provider: LsegDataProvider[pl.DataFrame],
+    maturity: Maturity,
+    root: str,
+    strikes: Sequence[Decimal],
+    max_strikes: int | None,
+) -> list[Instrument]:
+    """
+    Confirm candidate standard US equity or ETF options against archived history.
+    """
+
+    expiry = maturity.maturity_date
+    sides: tuple[OptionType, ...] = ("C", "P")
+    candidates = {
+        format_archived_opra_ric(root, expiry, strike, side): (strike, side)
+        for strike in strikes
+        for side in sides
+    }
+    instruments: list[Instrument] = []
+    for batch in batched(candidates, 20, strict=False):
+        try:
+            payloads = provider.request_historical_payloads(
+                batch, expiry - TimeDelta(days=21), expiry, ARCHIVE_FIELDS
+            )
+        except LDError as error:
+            responses = getattr(error, "response", None)
+            parts = responses if isinstance(responses, list) else [responses]
+            codes = {
+                getattr(entry, "code", None)
+                for part in parts
+                for entry in getattr(part, "errors", ()) or ()
+            }
+            if codes == {ARCHIVE_UNIVERSE_NOT_FOUND}:
+                continue
+            raise
+
+        for payload in payloads:
+            if payload.ric not in batch:
+                raise LsegSchemaError(f"Unexpected archived option RIC {payload.ric!r}")
+            if not any(
+                record.get(field) is not None
+                for record in payload.iter_records()
+                for field in ARCHIVE_FIELDS
+            ):
+                continue
+            strike, side = candidates[payload.ric]
+            instruments.append(
+                Instrument(
+                    maturity=maturity,
+                    strike=strike,
+                    option_type=side,
+                    exercise_type="A",
+                    currency="USD",
+                    lseg_ric=payload.ric,
+                )
+            )
+
+    selected_strikes = set(sorted({item.strike for item in instruments})[:max_strikes])
+    return [item for item in instruments if item.strike in selected_strikes]
+
+
 def load_instruments(
-    maturities: Sequence[Maturity], max_strikes: int | None
+    maturities: Sequence[Maturity],
+    max_strikes: int | None,
+    *,
+    opra_root: str | None = None,
+    archive_strikes: Sequence[Decimal] = (),
 ) -> list[Instrument]:
     """
     Discover option contracts for the exact RIC and expiry of each stored maturity.
     """
 
     instruments: list[Instrument] = []
+    today = Date.today()
     if maturities:
         with LsegDataProvider(adapter=PolarsAdapter()) as provider:
             for maturity in maturities:
@@ -102,10 +198,24 @@ def load_instruments(
                     )
                     continue
                 expiry = maturity.maturity_date
-                hits = provider.request_option_contracts(ric, expiry, expiry, exact_rics=True)
-                selected = build_instruments(
-                    maturity, provider.enrich_option_exercise_styles(hits[ric]), max_strikes
-                )
+                if expiry < today:
+                    if opra_root is None:
+                        logger.warning(
+                            f"{ric}: use --opra-root to look up expired expiry {expiry}"
+                        )
+                        continue
+                    selected = load_archived_instruments(
+                        provider, maturity, opra_root, archive_strikes, max_strikes
+                    )
+                else:
+                    hits = provider.request_option_contracts(
+                        ric, expiry, expiry, exact_rics=True
+                    )
+                    selected = build_instruments(
+                        maturity,
+                        provider.enrich_option_exercise_styles(hits[ric]),
+                        max_strikes,
+                    )
                 if not selected:
                     logger.warning(f"No eligible option contracts for {ric} on {expiry}")
                 instruments.extend(selected)
@@ -132,7 +242,9 @@ def save_instruments(
         ON CONFLICT (maturity_id, strike, option_type) DO UPDATE SET
             instrument_name = EXCLUDED.instrument_name,
             lseg_ric = CASE
-                WHEN existing.lseg_ric IS NULL
+                WHEN (existing.lseg_ric IS NULL
+                    OR existing.lseg_ric = split_part(EXCLUDED.lseg_ric, '^', 1)
+                )
                     AND existing.exercise_type = EXCLUDED.exercise_type
                     AND (existing.currency IS NULL OR EXCLUDED.currency IS NULL
                         OR existing.currency = EXCLUDED.currency)
@@ -147,12 +259,26 @@ def save_instruments(
 def parse_args() -> Namespace:
     parser = ArgumentParser(description="Load LSEG option instruments into PostgreSQL.")
     parser.add_argument("--product", help="Exact product name in PostgreSQL, for example AAPL")
-    parser.add_argument(
+    expiry_filter = parser.add_mutually_exclusive_group()
+    expiry_filter.add_argument(
         "--maturity-date",
         "--maturity",
         type=Date.fromisoformat,
         metavar="YYYY-MM-DD",
         help="Exact maturity date in PostgreSQL",
+    )
+    expiry_filter.add_argument(
+        "--year", type=int, help="Standard US monthly expiries in this year"
+    )
+    parser.add_argument(
+        "--opra-root", help="OPRA root for expired standard US equity or ETF options"
+    )
+    parser.add_argument(
+        "--strike-range",
+        nargs=3,
+        type=Decimal,
+        metavar=("FIRST", "LAST", "STEP"),
+        help="Candidate strikes to search for expired options, inclusive",
     )
     parser.add_argument(
         "--max-strikes",
@@ -162,6 +288,31 @@ def parse_args() -> Namespace:
     args = parser.parse_args()
     if args.max_strikes is not None and args.max_strikes < 1:
         parser.error("--max-strikes must be positive.")
+    if args.year is not None and not 1 <= args.year <= 9999:
+        parser.error("--year must be between 1 and 9999.")
+    if (args.opra_root is None) != (args.strike_range is None):
+        parser.error("--opra-root and --strike-range must be supplied together.")
+    args.archive_strikes = []
+    if args.opra_root is not None:
+        if not args.product or (args.year is None and args.maturity_date is None):
+            parser.error(
+                "--opra-root requires --product and either --year or --maturity-date."
+            )
+        if not args.opra_root.isascii() or not args.opra_root.isalnum():
+            parser.error("--opra-root must contain only ASCII letters and digits.")
+        args.opra_root = args.opra_root.upper()
+        first, last, step = args.strike_range
+        if not all(value.is_finite() for value in (first, last, step)) or not (
+            0 < first <= last < 10_000 and step >= Decimal("0.01")
+        ):
+            parser.error("--strike-range requires 0 < FIRST <= LAST < 10000 and STEP >= 0.01.")
+        for position in range(int((last - first) // step) + 1):
+            strike = first + position * step
+            try:
+                format_archived_opra_ric(args.opra_root, Date(2000, 1, 1), strike, "C")
+            except ValueError as error:
+                parser.error(str(error))
+            args.archive_strikes.append(strike)
     return args
 
 
@@ -175,13 +326,23 @@ def main() -> None:
             logger.warning(f"No stored product named {args.product!r}")
             return
         maturity_ids = None
-        if product_ids is not None or args.maturity_date is not None:
+        first_expiry = last_expiry = args.maturity_date
+        if args.year is not None:
+            first_expiry, last_expiry = Date(args.year, 1, 1), Date(args.year, 12, 31)
+        if product_ids is not None or first_expiry is not None:
             maturity_ids = postgres.find_maturities(
                 product_ids,
-                min_maturity_date=args.maturity_date,
-                max_maturity_date=args.maturity_date,
+                min_maturity_date=first_expiry,
+                max_maturity_date=last_expiry,
             )
         maturity_rows = postgres.get_maturities(maturity_ids)
+        if args.year is not None:
+            monthly_expiries = [
+                compute_us_monthly_expiry(args.year, month) for month in range(1, 13)
+            ]
+            maturity_rows = maturity_rows.filter(
+                pl.col("maturity_date").is_in(monthly_expiries)
+            )
         if maturity_rows.is_empty():
             logger.info("No matching maturities need instruments")
             return
@@ -200,7 +361,12 @@ def main() -> None:
             for row in maturity_rows.iter_rows(named=True)
         ]
 
-        instruments = load_instruments(maturities, args.max_strikes)
+        instruments = load_instruments(
+            maturities,
+            args.max_strikes,
+            opra_root=args.opra_root,
+            archive_strikes=args.archive_strikes,
+        )
         save_instruments(postgres, instruments)
 
     logger.info(f"Saved {len(instruments):,} instruments")

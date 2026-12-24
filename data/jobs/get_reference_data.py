@@ -2,6 +2,7 @@ from argparse import ArgumentParser, Namespace
 from datetime import date as Date
 from itertools import batched
 from time import perf_counter
+from typing import cast
 from uuid import UUID
 
 import polars as pl
@@ -13,7 +14,7 @@ from exfa.provider import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.utils.dates import get_last_trading_day
 from exfa.utils.logger import logger
 
-DEFAULT_BATCH_SIZE = 100
+DEFAULT_BATCH_SIZE = 500
 
 
 def fetch_option_data(
@@ -151,10 +152,20 @@ def parse_args() -> Namespace:
     return args
 
 
+def str_column(frame: pl.DataFrame, name: str) -> list[str]:
+    column = frame.get_column(name)
+    if column.dtype != pl.String:
+        raise TypeError(f"{name}: expected `str`, got {column.dtype}")
+    return cast(list[str], column.drop_nulls().to_list())
+
+
+def get_usd_product_names(postgres_provider: PostgresProvider[pl.DataFrame]) -> list[str]:
+    products = postgres_provider.get_products()
+    return str_column(products.filter(pl.col("underlying_currency") == "US Dollar"), "name")
+
+
 def main() -> None:
     args = parse_args()
-
-    args.maturity_date = None
 
     started = perf_counter()
 
@@ -169,6 +180,9 @@ def main() -> None:
         if args.end_date is not None
         else get_last_trading_day(TradingCalendar.NASDAQ, n_last=1)
     )
+    if end_date < start_date:
+        raise ValueError("End date must be on or after start date")
+
     instrument_ids = load_instrument_ids(args.product, args.maturity_date)
 
     if not instrument_ids:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date as Date
@@ -18,8 +17,17 @@ lazy import pandas as pd
 lazy import polars as pl
 lazy import pyarrow as pa
 
-from exfa.config import PostgresTable, normalize_lseg_assets, tables_registry
-from exfa.data_model import DataModel, Instrument, Maturity, Product, RefData
+from exfa.config import PostgresTable, tables_registry
+from exfa.data_model import (
+    DataModel,
+    EquityFundamental,
+    EquityPrice,
+    EquityTRBC,
+    Instrument,
+    Maturity,
+    Product,
+    RefData,
+)
 from exfa.utils import log_method, logger
 
 from .adapters import Adapter, PandasAdapter
@@ -225,9 +233,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return sql.SQL(", ").join(map(sql.Identifier, selected))
 
     @staticmethod
-    def normalize_filter[V](
-        values: V | Sequence[V] | None, scalar_type: type[V]
-    ) -> list[V] | None:
+    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
         if values is None:
             return None
         if isinstance(values, scalar_type):
@@ -253,20 +259,14 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (
-            (conflict_columns,)
-            if isinstance(conflict_columns, str)
-            else tuple(conflict_columns)
-        )
+        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns}
-            if isinstance(immutable_columns, str)
-            else set(immutable_columns)
+            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -315,9 +315,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(
-                        sql.SQL(", ").join(assignments)
-                    )
+                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -354,9 +352,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(
-                *(sql.Identifier(table.schema, table.base) for table in tables)
-            )
+            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
 
         connection = self.connection
 
@@ -434,87 +430,104 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             return [identifier for (identifier,) in cursor.fetchall()]
 
     @log_method
-    def get_equity_trbc(self, assets: str | Sequence[str] | None = None) -> T:
-        """
-        Read current equity classifications for the selected assets.
-        """
-        # TODO: change the query
-        warnings.deprecated("This function has been deprecated")
-
-        params = {"assets": normalize_lseg_assets(assets) if assets is not None else None}
-        query = """
-            SELECT *
+    def get_equity_trbc(
+        self, product_ids: UUID | Sequence[UUID] | None = None, columns: Sequence[str] | None = None
+    ) -> T:
+        query = sql.SQL("""
+            SELECT {}
             FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-            ORDER BY asset
-        """
-        return self.read_query(query, params, tables=(tables_registry.EquityTRBC_Table,))
+            WHERE (
+                %(ids)s::UUID[] IS NULL
+                OR product_id = ANY(%(ids)s::UUID[])
+            )
+            ORDER BY product_id
+        """).format(
+            self.build_projection(EquityTRBC, columns),
+            tables_registry.EquityTRBC_Table.identifier,
+        )
+        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
 
     @log_method
     def get_value_fundamentals(
         self,
-        assets: str | Sequence[str] | None = None,
+        product_ids: UUID | Sequence[UUID] | None = None,
         start_date: Date | None = None,
         end_date: Date | None = None,
+        columns: Sequence[str] | None = None,
     ) -> T:
         """
         Read historical fundamentals, including shares outstanding, for an inclusive date range.
         """
 
-        warnings.deprecated("This function has been deprecated")
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR product_id = ANY(%(ids)s::uuid[])
+            )
+            AND (
+                %(start_date)s::date IS NULL
+                OR date >= %(start_date)s::date
+            )
+            AND (
+                %(end_date)s::date IS NULL
+                OR date <= %(end_date)s::date
+            )
+            ORDER BY date, product_id
+        """).format(
+            self.build_projection(EquityFundamental, columns),
+            tables_registry.EquityFundamentals_Table.identifier,
+        )
 
         params = {
-            "assets": normalize_lseg_assets(assets) if assets is not None else None,
+            "ids": PostgresProvider.normalize_filter(product_ids, UUID),
             "start_date": start_date,
             "end_date": end_date,
         }
-        query = """
-            SELECT *
-            FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-              AND (%(start_date)s::date IS NULL OR date >= %(start_date)s)
-              AND (%(end_date)s::date IS NULL OR date <= %(end_date)s)
-            ORDER BY date, asset
-        """
-        return self.read_query(
-            query,
-            params,
-            tables=(tables_registry.EquityFundamentals_Table,),
-            index=("date", "asset"),
-        )
+
+        return self.read_query(query, params)
 
     @log_method
     def get_reference_underlying_prices(
         self,
-        assets: str | Sequence[str] | None = None,
+        product_ids: UUID | Sequence[UUID] | None = None,
         start_date: Date | None = None,
         end_date: Date | None = None,
+        columns: Sequence[str] | None = None,
     ) -> T:
         """
         Read historical market prices for the selected assets and inclusive date range.
         """
 
-        warnings.deprecated("This function has been deprecated")
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR product_id = ANY(%(ids)s::uuid[])
+            )
+            AND (
+                %(start_date)s::date IS NULL
+                OR date >= %(start_date)s::date
+            )
+            AND (
+                %(end_date)s::date IS NULL
+                OR date <= %(end_date)s::date
+            )
+            ORDER BY date, product_id
+        """).format(
+            self.build_projection(EquityPrice, columns),
+            tables_registry.EquityPrices_Table.identifier,
+        )
 
         params = {
-            "assets": normalize_lseg_assets(assets) if assets is not None else None,
+            "ids": PostgresProvider.normalize_filter(product_ids, UUID),
             "start_date": start_date,
             "end_date": end_date,
         }
-        query = """
-            SELECT *
-            FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-              AND (%(start_date)s::date IS NULL OR date >= %(start_date)s)
-              AND (%(end_date)s::date IS NULL OR date <= %(end_date)s)
-            ORDER BY date, asset
-        """
-        return self.read_query(
-            query,
-            params,
-            tables=(tables_registry.EquityPrices_Table,),
-            index=("date", "asset"),
-        )
+
+        return self.read_query(query, params)
 
     @log_method
     def find_products(self, product_names: str | Sequence[str] | None = None) -> list[UUID]:
@@ -583,9 +596,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError(
-                "Minimum maturity date must be on or before maximum maturity date"
-            )
+            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
 
         query = sql.SQL("""
             SELECT maturity_id

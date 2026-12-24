@@ -21,18 +21,15 @@ retain stored metadata when a field is missing from a fresh response.
 After applying the option schema and populating `lseg.products`, run:
 
 ```sh
-uv run data/jobs/get_maturities.py
-uv run data/jobs/get_maturities.py --product AAPL
+uv run data/jobs/set_up/get_maturities.py --year 2027
+uv run data/jobs/set_up/get_maturities.py --product AAPL --year 2027
 ```
 
-The job looks up the nearest distinct equity and index option expiries on or
-after today for each product's stored RIC. If a US exchange RIC returns no
-options, the search tries consolidated RICs, such as `AAPL.O` for `AAPL.OQ`
-or `ABBV.K` for `ABBV.N`. Use `--product` with an exact stored product name
-to limit the job to that product. The default limit is 12 maturities
-per product. Use `--max-maturities 6` to change it. Products without a stored RIC
-are logged and skipped. The job adds new product and expiry pairs to
-`lseg.maturities` and preserves existing maturity UUIDs on reruns.
+The job generates 12 standard US monthly expiry dates per year, accounting
+for Good Friday and Juneteenth. It verifies upcoming dates against LSEG Search
+and stores expired dates as calendar candidates. Use `--product` to select an
+exact stored product name. The default selection is USD products. Reruns
+preserve the existing maturity UUIDs.
 
 ## Refresh the instrument catalog
 
@@ -59,6 +56,29 @@ Apply the current schema to add `lseg_ric` to an existing catalog, then rerun th
 instrument job with the desired filters to fill missing RICs on matching rows.
 The job skips quotes for which LSEG cannot supply a supported exercise type.
 [LSEG listed-option contract reference](https://developers.lseg.com/en/api-catalog/refinitiv-data-platform/refinitiv-data-platform-apis/documentation/manuals-and-guides/ipa-financial-contracts/ipa-financial-contracts-option-contracts-eti)
+
+## Backfill expired US equity and ETF options
+
+LSEG Search drops expired options. For standard US equity and ETF contracts,
+the instrument job can build archived OPRA RIC candidates and check them against
+daily data from LSEG Historical Pricing. It stores contracts that return
+observations in the three weeks leading up to expiry. The strike range is
+inclusive and bounds the search. Use the actual OPRA root for the product.
+[LSEG archived options guide](https://developers.lseg.com/en/article-catalog/article/finding-expired-options-and-backtesting-a-short-iron-condor-stra)
+
+```sh
+uv run data/jobs/set_up/get_maturities.py --product QQQ --year 2022
+uv run data/jobs/set_up/get_instruments.py --product QQQ --year 2022 \
+  --opra-root QQQ --strike-range 300 380 1
+uv run data/jobs/get_reference_data.py --product QQQ --maturity-date 2022-01-21 \
+  --start-date 2022-01-10 --end-date 2022-01-21
+```
+
+Use an observation window that overlaps the contract's trading life. The
+reference-data job requests `THEO_VALUE` and `IMP_VOLT` using the stored archive
+RIC. For historical chain membership outside the supplied grid, LSEG offers
+Historical Chain Resolution with a Tick History entitlement.
+[LSEG Historical Chain Resolution tutorial](https://developers.lseg.com/en/api-catalog/refinitiv-tick-history/refinitiv-tick-history-rth-rest-api/tutorials/rest-api-tutorials/rest-api-tutorial-15--historical-chain-constituents-search)
 
 ## Load daily option prices
 
