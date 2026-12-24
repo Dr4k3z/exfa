@@ -7,16 +7,27 @@ from datetime import date as Date
 from itertools import repeat
 from types import TracebackType
 from typing import LiteralString, NamedTuple, Self, cast, overload
+from uuid import UUID
 
 import psycopg
 from dotenv import dotenv_values, find_dotenv
 from psycopg import sql
-from psycopg.abc import Params, QueryNoTemplate
+from psycopg.abc import Params
 lazy import pandas as pd
 lazy import polars as pl
 lazy import pyarrow as pa
 
-from exfa.config import PostgresTable, normalize_lseg_assets, tables_registry
+from exfa.config import PostgresTable, tables_registry
+from exfa.data_model import (
+    DataModel,
+    EquityFundamental,
+    EquityPrice,
+    EquityTRBC,
+    Instrument,
+    Maturity,
+    Product,
+    RefData,
+)
 from exfa.utils import log_method, logger
 
 from .adapters import Adapter, PandasAdapter
@@ -47,7 +58,14 @@ class InsertResult(NamedTuple):
     rejected_rows: list[RejectedRow]
 
 
-class PostgresProvider[T = pd.DataFrame]:
+class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
+    type Query = LiteralString | sql.SQL | sql.Composed
+
+    INSTRUMENT_NAME_SQL: LiteralString = """
+        p.name || ' ' || to_char(m.maturity_date, 'YYYY-MM-DD') || ' ' ||
+        trim_scale(i.strike)::text || ' ' || i.option_type
+    """
+
     @overload
     def __init__(
         self: PostgresProvider[pd.DataFrame],
@@ -195,6 +213,35 @@ class PostgresProvider[T = pd.DataFrame]:
 
         return columns
 
+    @staticmethod
+    def build_projection(
+        model: type[DataModel],
+        columns: Sequence[str] | None = None,
+    ) -> sql.Composed:
+        fields = model.database_fields()
+        selected = list(fields) if columns is None else list(columns)
+
+        if not selected:
+            raise ValueError("At least one column must be selected")
+
+        if unknown := set(selected) - set(fields):
+            raise ValueError(f"Unknown columns: {sorted(unknown)}")
+
+        if len(set(selected)) != len(selected):
+            raise ValueError("Duplicate column names are not allowed")
+
+        return sql.SQL(", ").join(map(sql.Identifier, selected))
+
+    @staticmethod
+    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
+        if values is None:
+            return None
+        if isinstance(values, scalar_type):
+            return [values]
+        if isinstance(values, Sequence):
+            return list(values)
+        raise TypeError("Expected a scalar or a sequence")
+
     @log_method
     def insert_dataframe_into_table(
         self,
@@ -203,22 +250,23 @@ class PostgresProvider[T = pd.DataFrame]:
         drop_unknown_columns: bool = True,
         conflict_columns: str | Sequence[str] = (),
         preserve_null_columns: str | Sequence[str] = (),
+        immutable_columns: str | Sequence[str] = (),
     ) -> InsertResult:
         """
         Write dataframe rows and report rejected rows by zero-based position.
+        Immutable columns are inserted once and excluded from conflict updates.
         """
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (
-            (conflict_columns,)
-            if isinstance(conflict_columns, str)
-            else tuple(conflict_columns)
-        )
+        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
+        )
+        immutable = (
+            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -257,7 +305,7 @@ class PostgresProvider[T = pd.DataFrame]:
                 )
                 assignments = []
                 for column in columns:
-                    if column in keys:
+                    if column in keys or column in immutable:
                         continue
                     identifier = sql.Identifier(column)
                     incoming = sql.SQL("EXCLUDED.{}").format(identifier)
@@ -267,9 +315,7 @@ class PostgresProvider[T = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(
-                        sql.SQL(", ").join(assignments)
-                    )
+                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -287,43 +333,47 @@ class PostgresProvider[T = pd.DataFrame]:
 
     def read_query(
         self,
-        query: QueryNoTemplate,
+        query: LiteralString | sql.SQL | sql.Composed,
         params: Params | None = None,
         tables: Sequence[PostgresTable] = (),
         index: Sequence[str] = (),
     ) -> T:
         """
-        Read a row-returning query through PyArrow and the configured dataframe adapter.
+        Read a row-returning query through PyArrow and the
+        configured dataframe adapter.
 
-        When tables are supplied, fill SQL identifier placeholders in order.
-        Bind values separately through params. Tables use the current connection.
-        Result values must be representable in Arrow. Cast numeric columns that
-        exceed Decimal128 precision to text to preserve their exact values.
+        PostgreSQL UUIDs are represented as Arrow strings.
         """
 
         if tables:
             if isinstance(query, str):
                 query = sql.SQL(cast(LiteralString, query))
+
             if not isinstance(query, sql.SQL):
-                raise TypeError("Table placeholders require a string or psycopg SQL template")
-            query = query.format(
-                *(sql.Identifier(table.schema, table.base) for table in tables)
-            )
+                raise TypeError("Table placeholders require a SQL template")
+
+            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
 
         connection = self.connection
+
         with connection.transaction(), connection.cursor() as cursor:
             cursor.execute(query, params)
+
             if cursor.description is None:
                 raise ValueError("The query must return columns")
+
             description = cursor.description
             names = [column.name for column in description]
+
             if len(set(names)) != len(names):
                 raise ValueError("The query must return unique column names")
+
             rows = cursor.fetchall()
 
-        arrow_types = {
+        arrow_types: dict[str, pa.DataType] = {
             "text": pa.string(),
             "varchar": pa.string(),
+            "uuid": pa.string(),
             "date": pa.date32(),
             "int2": pa.int16(),
             "int4": pa.int32(),
@@ -331,101 +381,360 @@ class PostgresProvider[T = pd.DataFrame]:
             "float4": pa.float32(),
             "float8": pa.float64(),
             "bool": pa.bool_(),
+            "bytea": pa.binary(),
         }
-        arrays = []
+
+        arrays: list[pa.Array] = []
         columns = list(zip(*rows, strict=True)) if rows else [()] * len(names)
+
         for column, values in zip(description, columns, strict=True):
             pg_type = connection.adapters.types.get(column.type_code)
-            arrow_type = arrow_types.get(pg_type.name) if pg_type is not None else None
+            type_name = pg_type.name if pg_type is not None else None
+            arrow_type = arrow_types.get(type_name) if type_name is not None else None
+
+            if type_name == "uuid":
+                values = tuple(str(value) if value is not None else None for value in values)
+
             try:
                 array = pa.array(values, type=arrow_type)
+
             except (pa.ArrowException, OverflowError) as exc:
                 raise ValueError(
-                    f"Cannot convert PostgreSQL result column {column.name!r} to Arrow. "
-                    "Cast the column to a supported type, such as text, in the query."
+                    f"Cannot convert PostgreSQL result column "
+                    f"{column.name!r} to Arrow. "
+                    "Cast the column to a supported type in the query."
                 ) from exc
+
             if pa.types.is_decimal256(array.type):
                 raise ValueError(
-                    f"PostgreSQL result column {column.name!r} exceeds Arrow Decimal128 "
-                    "precision. Cast the column to text in the query to preserve its exact value."
+                    f"PostgreSQL result column {column.name!r} exceeds "
+                    "Arrow Decimal128 precision. "
+                    "Cast the column to text to preserve its exact value."
                 )
+
             arrays.append(array)
+
         table = pa.Table.from_arrays(arrays, names=names)
+
         return self._adapter.shape_arrow_data(table, index=index)
 
-    @log_method
-    def get_equity_classifications(self, assets: str | Sequence[str] | None = None) -> T:
-        """
-        Read current equity classifications for the selected assets.
-        """
+    def _find_catalog_ids(
+        self,
+        query: Query,
+        params: Params | None = None,
+    ) -> list[UUID]:
+        connection = self.connection
 
-        params = {"assets": normalize_lseg_assets(assets) if assets is not None else None}
-        query = """
-            SELECT *
+        with connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(query, params)
+            return [identifier for (identifier,) in cursor.fetchall()]
+
+    @log_method
+    def get_equity_trbc(
+        self, product_ids: UUID | Sequence[UUID] | None = None, columns: Sequence[str] | None = None
+    ) -> T:
+        query = sql.SQL("""
+            SELECT {}
             FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-            ORDER BY asset
-        """
-        return self.read_query(
-            query, params, tables=(tables_registry.EquityClassification_Table,)
+            WHERE (
+                %(ids)s::UUID[] IS NULL
+                OR product_id = ANY(%(ids)s::UUID[])
+            )
+            ORDER BY product_id
+        """).format(
+            self.build_projection(EquityTRBC, columns),
+            tables_registry.EquityTRBC_Table.identifier,
         )
+        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
 
     @log_method
     def get_value_fundamentals(
         self,
-        assets: str | Sequence[str] | None = None,
+        product_ids: UUID | Sequence[UUID] | None = None,
         start_date: Date | None = None,
         end_date: Date | None = None,
+        columns: Sequence[str] | None = None,
     ) -> T:
         """
         Read historical fundamentals, including shares outstanding, for an inclusive date range.
         """
 
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR product_id = ANY(%(ids)s::uuid[])
+            )
+            AND (
+                %(start_date)s::date IS NULL
+                OR date >= %(start_date)s::date
+            )
+            AND (
+                %(end_date)s::date IS NULL
+                OR date <= %(end_date)s::date
+            )
+            ORDER BY date, product_id
+        """).format(
+            self.build_projection(EquityFundamental, columns),
+            tables_registry.EquityFundamentals_Table.identifier,
+        )
+
         params = {
-            "assets": normalize_lseg_assets(assets) if assets is not None else None,
+            "ids": PostgresProvider.normalize_filter(product_ids, UUID),
             "start_date": start_date,
             "end_date": end_date,
         }
-        query = """
-            SELECT *
-            FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-              AND (%(start_date)s::date IS NULL OR date >= %(start_date)s)
-              AND (%(end_date)s::date IS NULL OR date <= %(end_date)s)
-            ORDER BY date, asset
-        """
-        return self.read_query(
-            query,
-            params,
-            tables=(tables_registry.ValueFundamentals_Table,),
-            index=("date", "asset"),
-        )
+
+        return self.read_query(query, params)
 
     @log_method
-    def get_reference_prices(
+    def get_reference_underlying_prices(
         self,
-        assets: str | Sequence[str] | None = None,
-        *,
+        product_ids: UUID | Sequence[UUID] | None = None,
         start_date: Date | None = None,
         end_date: Date | None = None,
+        columns: Sequence[str] | None = None,
     ) -> T:
         """
         Read historical market prices for the selected assets and inclusive date range.
         """
 
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR product_id = ANY(%(ids)s::uuid[])
+            )
+            AND (
+                %(start_date)s::date IS NULL
+                OR date >= %(start_date)s::date
+            )
+            AND (
+                %(end_date)s::date IS NULL
+                OR date <= %(end_date)s::date
+            )
+            ORDER BY date, product_id
+        """).format(
+            self.build_projection(EquityPrice, columns),
+            tables_registry.EquityPrices_Table.identifier,
+        )
+
         params = {
-            "assets": normalize_lseg_assets(assets) if assets is not None else None,
+            "ids": PostgresProvider.normalize_filter(product_ids, UUID),
             "start_date": start_date,
             "end_date": end_date,
         }
-        query = """
-            SELECT *
-            FROM {}
-            WHERE (%(assets)s::text[] IS NULL OR asset = ANY(%(assets)s))
-              AND (%(start_date)s::date IS NULL OR date >= %(start_date)s)
-              AND (%(end_date)s::date IS NULL OR date <= %(end_date)s)
-            ORDER BY date, asset
+
+        return self.read_query(query, params)
+
+    @log_method
+    def find_products(self, product_names: str | Sequence[str] | None = None) -> list[UUID]:
         """
-        return self.read_query(
-            query, params, tables=(tables_registry.RefPrices_Table,), index=("date", "asset")
+        Find product IDs by exact product name.
+        """
+
+        query = sql.SQL("""
+            SELECT product_id
+            FROM {}
+            WHERE (
+                %(names)s::text[] IS NULL
+                OR name = ANY(%(names)s::text[])
+            )
+            ORDER BY name
+        """).format(
+            tables_registry.Products_Table.identifier,
         )
+
+        names = PostgresProvider.normalize_filter(product_names, str)
+        params = {"names": ([name.strip() for name in names] if names is not None else None)}
+
+        return self._find_catalog_ids(query, params)
+
+    @log_method
+    def get_products(
+        self,
+        product_ids: UUID | Sequence[UUID] | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> T:
+        """
+        Read products from the catalog.
+        """
+
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR product_id = ANY(%(ids)s::uuid[])
+            )
+            ORDER BY name
+        """).format(
+            self.build_projection(Product, columns),
+            tables_registry.Products_Table.identifier,
+        )
+
+        return self.read_query(
+            query,
+            {"ids": PostgresProvider.normalize_filter(product_ids, UUID)},
+        )
+
+    @log_method
+    def find_maturities(
+        self,
+        product_ids: UUID | Sequence[UUID] | None = None,
+        min_maturity_date: Date | None = None,
+        max_maturity_date: Date | None = None,
+    ) -> list[UUID]:
+        """
+        Find maturity IDs for the selected products and inclusive expiry range.
+        """
+
+        if (
+            min_maturity_date is not None
+            and max_maturity_date is not None
+            and min_maturity_date > max_maturity_date
+        ):
+            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
+
+        query = sql.SQL("""
+            SELECT maturity_id
+            FROM {}
+            WHERE (%(ids)s::uuid[] IS NULL OR product_id = ANY(%(ids)s))
+              AND (%(first)s::date IS NULL OR maturity_date >= %(first)s)
+              AND (%(last)s::date IS NULL OR maturity_date <= %(last)s)
+            ORDER BY product_id, maturity_date 
+        """).format(tables_registry.Maturities_Table.identifier)
+
+        params = {
+            "ids": PostgresProvider.normalize_filter(product_ids, UUID),
+            "first": min_maturity_date,
+            "last": max_maturity_date,
+        }
+        return self._find_catalog_ids(query, params)
+
+    @log_method
+    def get_maturities(
+        self,
+        maturity_ids: UUID | Sequence[UUID] | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> T:
+        """
+        Read maturities, optionally restricted to the given maturity IDs.
+        """
+
+        query = sql.SQL("""
+            SELECT 
+                {}
+            FROM {}
+            WHERE (%(ids)s::uuid[] IS NULL OR maturity_id = ANY(%(ids)s::uuid[]))
+            ORDER BY product_id, maturity_date
+        """).format(
+            self.build_projection(Maturity, columns),
+            tables_registry.Maturities_Table.identifier,
+        )
+
+        return self.read_query(
+            query, {"ids": PostgresProvider.normalize_filter(maturity_ids, UUID)}
+        )
+
+    @log_method
+    def find_instruments(
+        self,
+        instrument_names: str | Sequence[str] | None = None,
+    ) -> list[UUID]:
+        """
+        Find instrument IDs by exact canonical contract name.
+        """
+
+        query = sql.SQL("""
+            SELECT instrument_id
+            FROM (
+                SELECT
+                    i.instrument_id,
+                    {instrument_name} AS instrument_name
+                FROM {instruments} AS i
+                JOIN {maturities} AS m ON i.maturity_id = m.maturity_id
+                JOIN {products} AS p ON m.product_id = p.product_id
+            ) AS named
+            WHERE (
+                %(names)s::text[] IS NULL
+                OR instrument_name = ANY(%(names)s::text[])
+            )
+            ORDER BY instrument_name, instrument_id
+        """).format(
+            instrument_name=sql.SQL(self.INSTRUMENT_NAME_SQL),
+            instruments=tables_registry.Instruments_Table.identifier,
+            maturities=tables_registry.Maturities_Table.identifier,
+            products=tables_registry.Products_Table.identifier,
+        )
+
+        names = PostgresProvider.normalize_filter(instrument_names, str)
+
+        params = {
+            "names": [name.strip() for name in names] if names is not None else None,
+        }
+
+        return self._find_catalog_ids(query, params)
+
+    @log_method
+    def get_instruments(
+        self,
+        instrument_ids: UUID | Sequence[UUID] | None = None,
+        maturity_ids: UUID | Sequence[UUID] | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> T:
+        """
+        Read instruments from the catalog.
+        """
+
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE (
+                %(ids)s::uuid[] IS NULL
+                OR instrument_id = ANY(%(ids)s::uuid[])
+            )
+            AND (
+                %(maturities)s::uuid[] IS NULL
+                OR maturity_id = ANY(%(maturities)s::uuid[])
+            )
+            ORDER BY maturity_id, strike, option_type
+        """).format(
+            self.build_projection(Instrument, columns),
+            tables_registry.Instruments_Table.identifier,
+        )
+
+        params = {
+            "ids": PostgresProvider.normalize_filter(instrument_ids, UUID),
+            "maturities": PostgresProvider.normalize_filter(maturity_ids, UUID),
+        }
+
+        return self.read_query(query, params)
+
+    @log_method
+    def get_reference_data(
+        self,
+        instrument_ids: UUID | Sequence[UUID],
+        ref_date: Date,
+        columns: Sequence[str] | None = None,
+    ) -> T:
+
+        query = sql.SQL("""
+            SELECT {}
+            FROM {}
+            WHERE instrument_id = ANY(%(ids)s::uuid[])
+            AND date = %(ref_date)s
+            ORDER BY instrument_id
+        """).format(
+            self.build_projection(RefData, columns),
+            tables_registry.OptionReferenceData_Table.identifier,
+        )
+
+        params = {
+            "ids": self.normalize_filter(instrument_ids, UUID),
+            "ref_date": ref_date,
+        }
+
+        return self.read_query(query, params)
