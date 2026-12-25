@@ -1,3 +1,13 @@
-from .vol_surface import ParametricVolSurface, VolGrid, VolSurface, plot_3d, plot_per_maturity
+from .lst_surface import LSTVolSurface
+from .lstc_surface import LSTCVolSurface
+from .visuals import plot_3d, plot_per_maturity
+from .vol_surface import VolGrid, VolSurface
 
-__all__ = ["ParametricVolSurface", "VolGrid", "VolSurface", "plot_3d", "plot_per_maturity"]
+__all__ = [
+    "LSTCVolSurface",
+    "LSTVolSurface",
+    "VolGrid",
+    "VolSurface",
+    "plot_3d",
+    "plot_per_maturity",
+]

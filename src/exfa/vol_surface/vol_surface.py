@@ -1,16 +1,13 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date as Date
-from math import ceil
-from typing import Self, override
+from typing import Protocol, Self
 
 import numpy as np
-from matplotlib.figure import Figure
 from numpy.typing import NDArray
 from sklearn.exceptions import NotFittedError
-lazy import matplotlib.pyplot as plt
-lazy import matplotlib.ticker as mticker
 lazy import pandas as pd
 lazy import polars as pl
 
@@ -25,6 +22,7 @@ class VolGrid:
     maturity_dates: NDArray[np.datetime64]
     strikes: NDArray[np.float64]
     implied_vols: NDArray[np.float64]
+    option_types: NDArray[np.str_]
 
     @property
     def moneyness(self) -> NDArray[np.float64]:
@@ -36,13 +34,29 @@ class VolGrid:
         return days.astype(np.float64) / 365.0
 
     @classmethod
-    def from_pandas_df(cls, implied_vols: pd.DataFrame, date: Date, spot_price: np.float64) -> Self:
+    def from_pandas_df(
+        cls,
+        implied_vols: pd.DataFrame,
+        date: Date,
+        spot_price: np.float64,
+        option_type_level: str = "option_type",
+        strike_level: str | int = "strike",
+    ) -> VolGrid:
+        index = implied_vols.index
+        if isinstance(index, pd.MultiIndex):
+            strikes = index.get_level_values(strike_level)
+            option_types = np.asarray(index.get_level_values(option_type_level), dtype=np.str_)
+        else:
+            strikes = index
+            option_types = np.full(len(index), "", dtype=np.str_)
+
         return cls(
             date=date,
             spot_price=spot_price,
             maturity_dates=np.asarray(implied_vols.columns, dtype="datetime64[D]"),
-            strikes=implied_vols.index.to_numpy(dtype=np.float64),
+            strikes=strikes.to_numpy(dtype=np.float64),
             implied_vols=implied_vols.to_numpy(dtype=np.float64, na_value=np.nan),
+            option_types=option_types,
         )
 
     @classmethod
@@ -54,12 +68,14 @@ class VolGrid:
         strike_column: str = "strike",
         maturity_column: str = "maturity_date",
         vol_column: str = "implied_volatility",
-    ) -> Self:
+        option_type_column: str = "option_type",
+    ) -> VolGrid:
         grid = (
             implied_vols.select(
                 pl.col(strike_column).cast(pl.Float64),
                 pl.col(maturity_column).cast(pl.Date),
                 pl.col(vol_column).cast(pl.Float64),
+                pl.col(option_type_column).cast(pl.String),
             )
             .filter(
                 (pl.col(maturity_column) > date)
@@ -67,22 +83,28 @@ class VolGrid:
                 & (pl.col(strike_column) > 0)
                 & pl.col(vol_column).is_finite()
                 & (pl.col(vol_column) > 0)
+                & pl.col(option_type_column).is_in(["C", "P"])
             )
-            .with_columns(pl.col(maturity_column).cast(pl.String), pl.col(vol_column) / 100.0)
+            .with_columns(
+                pl.col(maturity_column).cast(pl.String),
+                pl.col(vol_column) / 100.0,
+            )
             .pivot(
                 on=maturity_column,
-                index=strike_column,
+                index=[strike_column, option_type_column],
                 values=vol_column,
                 aggregate_function="mean",
                 sort_columns=True,
             )
-            .sort(strike_column)
+            .sort([strike_column, option_type_column])
         )
 
         if grid.is_empty():
             raise ValueError("No valid implied volatility observations")
 
-        maturities = [column for column in grid.columns if column != strike_column]
+        maturities = [
+            column for column in grid.columns if column not in (strike_column, option_type_column)
+        ]
 
         return cls(
             date=date,
@@ -90,16 +112,69 @@ class VolGrid:
             maturity_dates=np.asarray(maturities, dtype="datetime64[D]"),
             strikes=grid[strike_column].to_numpy(),
             implied_vols=grid.select(maturities).to_numpy(),
+            option_types=np.asarray(grid[option_type_column].to_list(), dtype=np.str_),
         )
 
 
-class VolSurface:
+def compute_valid_mask(vol_grid: VolGrid) -> NDArray[np.bool_]:
+    moneyness = vol_grid.moneyness[:, None]
+    maturities = vol_grid.times_to_maturity[None, :]
+    vols = vol_grid.implied_vols
+
+    return (
+        np.isfinite(vols)
+        & np.isfinite(moneyness)
+        & np.isfinite(maturities)
+        & (vols >= 0.05)
+        & (vols <= 1.50)
+        & (moneyness > 0)
+        & (maturities > 0)
+    )
+
+
+def compute_regression_sample(
+    vol_grid: VolGrid,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.bool_],
+]:
+    moneyness, maturities = np.meshgrid(
+        vol_grid.moneyness,
+        vol_grid.times_to_maturity,
+        indexing="ij",
+    )
+
+    valid = (
+        compute_valid_mask(vol_grid)
+        & (moneyness >= 0.70)
+        & (moneyness <= 1.30)
+        & (maturities >= 30.0 / 365.0)
+        & (maturities <= 1.0)
+    )
+
+    X = np.column_stack((moneyness[valid], maturities[valid]))
+    y = vol_grid.implied_vols[valid]
+
+    return X, y, valid
+
+
+class VolSurfaceParameters(Protocol):
+    def _asdict(self) -> dict[str, float]: ...
+
+
+class VolSurface[ParametersT: VolSurfaceParameters](ABC):
     def __init__(
         self, product_name: str, vol_grid: VolGrid | None = None, ttm_convention: TTM = TTM.ACT_365
     ) -> None:
         self._product_name = product_name
         self._vol_grid = vol_grid
         self._ttm_convention = ttm_convention
+        self._parameters: ParametersT | None = None
+
+    @property
+    def model_id(self) -> str:
+        return type(self).__name__.lower()
 
     @property
     def product_name(self) -> str:
@@ -111,223 +186,47 @@ class VolSurface:
             raise NotFittedError("The VolSurface hasn't been fitted yet")
         return self._vol_grid
 
-    def _fit(self, vol_grid: VolGrid) -> None:
-        # Method overridden by child classes
-        pass
+    @property
+    def parameters(self) -> ParametersT:
+        if self._parameters is None:
+            raise NotFittedError("The VolSurface hasn't been fitted yet")
+        return self._parameters
+
+    @abstractmethod
+    def _fit(self, vol_grid: VolGrid) -> ParametersT: ...
+
+    @abstractmethod
+    def predict(
+        self, strikes: NDArray[np.float64], times_to_maturity: NDArray[np.float64]
+    ) -> NDArray[np.float64]: ...
 
     def fit(self, vol_grid: VolGrid) -> Self:
-        self._fit(vol_grid)
+        self._parameters = self._fit(vol_grid)
         self._vol_grid = vol_grid
         return self
 
-
-class ParametricVolSurface(VolSurface):
-    """
-    IV_{i,t,l} = a_{i,t} + b_{i,t}*(S_{t} / K_{i,l}) + c_{j,t}*(DTM_{j,l}) + epsilon_{i,t,l}
-    """
-
-    def __init__(
-        self, product_name: str, vol_grid: VolGrid | None = None, ttm_convention: TTM = TTM.ACT_365
-    ) -> None:
-        super().__init__(product_name, vol_grid, ttm_convention)
-
-        self._coefficients: NDArray[np.float32] | None = None
-
-    @property
-    def coefficients(self) -> tuple[np.float32, ...]:
-        if self._coefficients is None:
-            raise NotFittedError("The VolSurface hasn't been fitted yet")
-        a, b, c = self._coefficients
-        return np.float32(a), np.float32(b), np.float32(c)
-
-    @property
-    def vol_level(self) -> np.float32:
-        return self.coefficients[0]
-
-    @property
-    def skew(self) -> np.float32:
-        return self.coefficients[1]
-
-    @property
-    def term_structure(self) -> np.float32:
-        return self.coefficients[2]
-
-    @override
-    def _fit(self, vol_grid: VolGrid) -> None:
-        moneyness, maturities = np.meshgrid(
-            vol_grid.moneyness - 1.0,
-            vol_grid.times_to_maturity - self._ttm_convention,
-            indexing="ij",
-        )
-
-        y = vol_grid.implied_vols.ravel()
-        X = np.column_stack((np.ones(y.size), moneyness.ravel(), maturities.ravel()))
-
-        # Remove missing or invalid observations.
-        valid = np.isfinite(y) & (y > 0)
-        X = X[valid]
-        y = y[valid]
-
-        if y.size < 3:
-            raise ValueError("Insufficient volatility observations")
-
-        coefficients, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
-
-        if rank < 3:
-            raise ValueError(
-                "Cannot uniquely estimate surface parameters: rank-deficient design matrix"
-            )
-
-        self._coefficients = coefficients
-
-    def predict(
-        self, strikes: NDArray[np.float64], times_to_maturity: NDArray[np.float64]
-    ) -> NDArray[np.float64]:
-        a, b, c = self.coefficients
-        strikes = np.asarray(strikes, dtype=np.float64)
-        maturities = np.asarray(times_to_maturity, dtype=np.float64)
-        return np.asarray(
-            a
-            + b * (self.vol_grid.spot_price / strikes - 1.0)
-            + c * (maturities - self._ttm_convention)
-        )
-
-    @property
-    def fitted_vols(self) -> NDArray[np.float64]:
+    def get_fitted_vols(self) -> NDArray[np.float64]:
         return self.predict(
             strikes=self.vol_grid.strikes[:, None],
             times_to_maturity=self.vol_grid.times_to_maturity[None, :],
         )
 
-    @property
-    def residuals(self) -> NDArray[np.float64]:
-        return self.vol_grid.implied_vols - self.fitted_vols
+    def get_residuals(self) -> NDArray[np.float64]:
+        return self.vol_grid.implied_vols - self.get_fitted_vols()
 
-    @property
-    def rmse(self) -> float:
+    def get_rmse(self) -> float:
         observed = self.vol_grid.implied_vols
         valid = np.isfinite(observed) & (observed > 0)
+        return float(np.sqrt(np.mean(self.get_residuals()[valid] ** 2)))
 
-        return float(np.sqrt(np.mean(self.residuals[valid] ** 2)))
+    def get_in_sample_rmse(self) -> float:
+        _, _, mask = compute_regression_sample(self.vol_grid)
+        return float(np.sqrt(np.mean(self.get_residuals()[mask] ** 2)))
 
-
-def plot_3d(surface: ParametricVolSurface) -> Figure:
-    grid = surface.vol_grid
-
-    strikes, maturities = np.meshgrid(grid.strikes, grid.times_to_maturity * 365.0, indexing="ij")
-
-    observed = grid.implied_vols
-    fitted = surface.fitted_vols
-
-    valid = np.isfinite(observed) & (observed > 0)
-
-    fig = plt.figure(figsize=(12, 8))
-    ax = fig.add_subplot(111, projection="3d")
-
-    ax.scatter(
-        strikes[valid],
-        maturities[valid],
-        observed[valid],
-        color="tab:blue",
-        s=8,
-        alpha=0.6,
-        label="Observed IV",
-    )
-
-    ax.plot_surface(
-        strikes,
-        maturities,
-        fitted,
-        color="tab:orange",
-        alpha=0.4,
-        linewidth=0,
-        label="Fitted surface",
-    )
-
-    ax.set_xlabel("Strike")
-    ax.set_ylabel("Days to maturity")
-    ax.set_zlabel("Implied volatility")
-    ax.zaxis.set_major_formatter(mticker.PercentFormatter(1.0))
-    ax.set_title(
-        f"{surface.product_name} — Volatility Surface\n{grid.date} | RMSE: {surface.rmse:.2%}"
-    )
-    ax.view_init(elev=25, azim=-135)
-    ax.legend()
-    fig.tight_layout()
-    return fig
-
-
-def plot_per_maturity(
-    surface: ParametricVolSurface, ncols: int = 3, use_moneyness: bool = False
-) -> Figure:
-    grid = surface.vol_grid
-    observed = grid.implied_vols
-    fitted = surface.fitted_vols
-
-    n_maturities = grid.maturity_dates.size
-    ncols = min(ncols, n_maturities)
-    nrows = ceil(n_maturities / ncols)
-
-    x = grid.moneyness if use_moneyness else grid.strikes
-    xlabel = "Moneyness (S/K)" if use_moneyness else "Strike"
-    atm = 1.0 if use_moneyness else grid.spot_price
-
-    fig, axes = plt.subplots(
-        nrows=nrows,
-        ncols=ncols,
-        figsize=(5 * ncols, 3.5 * nrows),
-        squeeze=False,
-        sharey=True,
-    )
-
-    for j, ax in enumerate(axes.ravel()):
-        if j >= n_maturities:
-            ax.set_visible(False)
-            continue
-
-        y = observed[:, j]
-        y_hat = fitted[:, j]
-        valid = np.isfinite(y) & (y > 0)
-        ax.scatter(
-            x[valid],
-            y[valid],
-            color="tab:blue",
-            s=12,
-            alpha=0.7,
-            label="Observed IV",
-        )
-        ax.plot(
-            x[valid],
-            y_hat[valid],
-            color="tab:orange",
-            linewidth=1.8,
-            label="Fitted IV",
-        )
-        ax.axvline(
-            atm,
-            color="gray",
-            linestyle="--",
-            linewidth=0.8,
-            alpha=0.6,
-            label="ATM",
-        )
-
-        rmse = float(np.sqrt(np.mean((y[valid] - y_hat[valid]) ** 2))) if valid.any() else np.nan
-        dtm = round(float(grid.times_to_maturity[j]) * 365.0)
-        ax.set_title(f"{grid.maturity_dates[j]} — {dtm} DTM\nRMSE: {rmse:.2%}")
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel("Implied volatility")
-        ax.yaxis.set_major_formatter(mticker.PercentFormatter(1.0))
-        ax.grid(alpha=0.2)
-
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(
-        handles,
-        labels,
-        loc="upper center",
-        ncol=3,
-        bbox_to_anchor=(0.5, 0.96),
-    )
-    fig.suptitle(f"{surface.product_name} — Volatility Smiles ({grid.date})", fontsize=16)
-    fig.tight_layout(rect=(0, 0, 1, 0.92))
-    return fig
+    def get_out_of_sample_rmse(self) -> float:
+        _, _, in_sample = compute_regression_sample(self.vol_grid)
+        valid = compute_valid_mask(self.vol_grid)
+        mask = valid & ~in_sample
+        if not np.any(mask):
+            return float("nan")
+        return float(np.sqrt(np.mean(self.get_residuals()[mask] ** 2)))

@@ -40,17 +40,6 @@ CREATE TABLE IF NOT EXISTS lseg.instruments (
     UNIQUE (maturity_id, strike, option_type)
 );
 
-CREATE TABLE IF NOT EXISTS lseg.ref_prices (
-    date DATE NOT NULL,
-    instrument_id UUID NOT NULL,
-    ref_price DOUBLE PRECISION,
-    -- implied_volatility DOUBLE PRECISION,
-
-    PRIMARY KEY (date, instrument_id),
-    CHECK (ref_price > 0 AND ref_price < 'Infinity'::NUMERIC),
-    FOREIGN KEY (instrument_id) REFERENCES lseg.instruments (instrument_id)
-);
-
 CREATE TABLE IF NOT EXISTS lseg.ref_data (
     date DATE NOT NULL,
     instrument_id UUID NOT NULL

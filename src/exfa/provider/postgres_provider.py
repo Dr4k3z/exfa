@@ -251,10 +251,13 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         conflict_columns: str | Sequence[str] = (),
         preserve_null_columns: str | Sequence[str] = (),
         immutable_columns: str | Sequence[str] = (),
+        *,
+        atomic: bool = False,
     ) -> InsertResult:
         """
         Write dataframe rows and report rejected rows by zero-based position.
         Immutable columns are inserted once and excluded from conflict updates.
+        Atomic writes execute as a batch and roll back if any row fails.
         """
 
         inserted = 0
@@ -280,7 +283,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                     f"Conflict columns must be present in the insert: {sorted(missing_keys)}"
                 )
 
-            target: sql.Composable = sql.Identifier(table.schema, table.base)
+            target: sql.Composable = table.identifier
             if keys:
                 target = sql.SQL("{} AS existing_row").format(target)
             if columns:
@@ -318,6 +321,10 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                     query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
                 else:
                     query += sql.SQL(" DO NOTHING")
+
+            if atomic:
+                cur.executemany(query, rows)
+                return InsertResult(cur.rowcount, [])
 
             for position, row in enumerate(rows):
                 try:

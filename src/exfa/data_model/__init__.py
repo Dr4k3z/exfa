@@ -5,7 +5,7 @@ from .instruments import Instrument
 from .maturities import Maturity
 from .products import Product
 from .ref_data import RefData, ref_data_to_dataframe
-from .utils import DataModel
+from .utils import DataModel, OptionType
 
 __all__ = [
     "DataModel",
@@ -14,6 +14,7 @@ __all__ = [
     "EquityTRBC",
     "Instrument",
     "Maturity",
+    "OptionType",
     "Product",
     "RefData",
     "equity_fundamental_to_dataframe",
