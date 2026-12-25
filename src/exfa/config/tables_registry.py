@@ -38,3 +38,7 @@ EquityTRBC_Table = PostgresTable(
 EquityFundamentals_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_fundamentals"
 )
+
+VolFit_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="vol_surface_fit"
+)

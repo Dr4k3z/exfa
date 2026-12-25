@@ -233,7 +233,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return sql.SQL(", ").join(map(sql.Identifier, selected))
 
     @staticmethod
-    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
+    def normalize_filter[V](
+        values: V | Sequence[V] | None, scalar_type: type[V]
+    ) -> list[V] | None:
         if values is None:
             return None
         if isinstance(values, scalar_type):
@@ -251,22 +253,31 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         conflict_columns: str | Sequence[str] = (),
         preserve_null_columns: str | Sequence[str] = (),
         immutable_columns: str | Sequence[str] = (),
+        *,
+        atomic: bool = False,
     ) -> InsertResult:
         """
         Write dataframe rows and report rejected rows by zero-based position.
         Immutable columns are inserted once and excluded from conflict updates.
+        Atomic writes execute as a batch and roll back if any row fails.
         """
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
+        keys = (
+            (conflict_columns,)
+            if isinstance(conflict_columns, str)
+            else tuple(conflict_columns)
+        )
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
+            {immutable_columns}
+            if isinstance(immutable_columns, str)
+            else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -280,7 +291,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                     f"Conflict columns must be present in the insert: {sorted(missing_keys)}"
                 )
 
-            target: sql.Composable = sql.Identifier(table.schema, table.base)
+            target: sql.Composable = table.identifier
             if keys:
                 target = sql.SQL("{} AS existing_row").format(target)
             if columns:
@@ -315,9 +326,15 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
+                    query += sql.SQL(" DO UPDATE SET {}").format(
+                        sql.SQL(", ").join(assignments)
+                    )
                 else:
                     query += sql.SQL(" DO NOTHING")
+
+            if atomic:
+                cur.executemany(query, rows)
+                return InsertResult(cur.rowcount, [])
 
             for position, row in enumerate(rows):
                 try:
@@ -352,7 +369,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
+            query = query.format(
+                *(sql.Identifier(table.schema, table.base) for table in tables)
+            )
 
         connection = self.connection
 
@@ -431,7 +450,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
     @log_method
     def get_equity_trbc(
-        self, product_ids: UUID | Sequence[UUID] | None = None, columns: Sequence[str] | None = None
+        self,
+        product_ids: UUID | Sequence[UUID] | None = None,
+        columns: Sequence[str] | None = None,
     ) -> T:
         query = sql.SQL("""
             SELECT {}
@@ -445,7 +466,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             self.build_projection(EquityTRBC, columns),
             tables_registry.EquityTRBC_Table.identifier,
         )
-        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
+        return self.read_query(
+            query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)}
+        )
 
     @log_method
     def get_value_fundamentals(
@@ -596,7 +619,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
+            raise ValueError(
+                "Minimum maturity date must be on or before maximum maturity date"
+            )
 
         query = sql.SQL("""
             SELECT maturity_id
@@ -734,6 +759,47 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         params = {
             "ids": self.normalize_filter(instrument_ids, UUID),
+            "ref_date": ref_date,
+        }
+
+        return self.read_query(query, params)
+
+    @log_method
+    def get_vols_grid(self, product_ids: UUID | Sequence[UUID], ref_date: Date) -> T:
+        query = sql.SQL("""
+            SELECT
+                i.instrument_id,
+                m.maturity_date,
+                i.strike,
+                i.option_type,
+                r.implied_volatility
+            FROM {} AS r
+            JOIN {} AS i
+                ON r.instrument_id = i.instrument_id
+            JOIN {} AS m
+                ON i.maturity_id = m.maturity_id
+            JOIN {} AS p
+                ON m.product_id = p.product_id
+            WHERE p.product_id = ANY(%(ids)s::uuid[])
+                AND r.date = %(ref_date)s
+                AND m.maturity_date > %(ref_date)s
+                AND r.implied_volatility IS NOT NULL
+                AND r.implied_volatility > 0
+                AND r.implied_volatility < 'Infinity'
+            ORDER BY
+                p.product_id,
+                m.maturity_date,
+                i.strike,
+                i.option_type
+        """).format(
+            tables_registry.OptionReferenceData_Table.identifier,
+            tables_registry.Instruments_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
+            tables_registry.Products_Table.identifier,
+        )
+
+        params = {
+            "ids": self.normalize_filter(product_ids, UUID),
             "ref_date": ref_date,
         }
 
