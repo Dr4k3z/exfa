@@ -11,7 +11,9 @@ from .vol_surface import VolSurface, VolSurfaceParameters
 def plot_3d[ParametersT: VolSurfaceParameters](surface: VolSurface[ParametersT]) -> Figure:
     grid = surface.vol_grid
 
-    strikes, maturities = np.meshgrid(grid.strikes, grid.times_to_maturity * 365.0, indexing="ij")
+    strikes, maturities = np.meshgrid(
+        grid.strikes, grid.times_to_maturity * 365.0, indexing="ij"
+    )
 
     observed = grid.implied_vols
     fitted = surface.fitted_vols
@@ -109,7 +111,9 @@ def plot_per_maturity[ParametersT: VolSurfaceParameters](
             label="ATM",
         )
 
-        rmse = float(np.sqrt(np.mean((y[valid] - y_hat[valid]) ** 2))) if valid.any() else np.nan
+        rmse = (
+            float(np.sqrt(np.mean((y[valid] - y_hat[valid]) ** 2))) if valid.any() else np.nan
+        )
         dtm = round(float(grid.times_to_maturity[j]) * 365.0)
         ax.set_title(f"{grid.maturity_dates[j]} — {dtm} DTM\nRMSE: {rmse:.2%}")
         ax.set_xlabel(xlabel)

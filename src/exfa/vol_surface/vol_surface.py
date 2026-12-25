@@ -103,7 +103,9 @@ class VolGrid:
             raise ValueError("No valid implied volatility observations")
 
         maturities = [
-            column for column in grid.columns if column not in (strike_column, option_type_column)
+            column
+            for column in grid.columns
+            if column not in (strike_column, option_type_column)
         ]
 
         return cls(
@@ -165,7 +167,10 @@ class VolSurfaceParameters(Protocol):
 
 class VolSurface[ParametersT: VolSurfaceParameters](ABC):
     def __init__(
-        self, product_name: str, vol_grid: VolGrid | None = None, ttm_convention: TTM = TTM.ACT_365
+        self,
+        product_name: str,
+        vol_grid: VolGrid | None = None,
+        ttm_convention: TTM = TTM.ACT_365,
     ) -> None:
         self._product_name = product_name
         self._vol_grid = vol_grid
