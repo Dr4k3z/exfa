@@ -1,3 +1,25 @@
+# Option data
+
+## Import OptionsDX end-of-day data
+
+Apply the [OptionsDX schema](optionsDX_schema.sql) to the same PostgreSQL
+database configured for the import job, then pass the extracted files or
+quarterly directories. PostgreSQL stores the schema name as lowercase `optionsdx`.
+
+```sh
+psql -X -d exfa -v ON_ERROR_STOP=1 -f data/optionsDX_schema.sql
+uv run data/jobs/import_optionsdx.py --product NVDA data/optionsDX/nvda_eod_2022q[1-4]-*
+```
+
+The job reads comma-delimited `.csv` and `.txt` files recursively. Use
+`--currency` and `--exercise-type` to override the USD and American defaults.
+Each populated call or put becomes a reference observation in
+`optionsdx.ref_data`. The provider's last-trade price maps to `close_price`,
+and implied volatility is converted from decimal to percent to match the LSEG
+format. Missing implied volatility stays NULL. Reruns upsert observations by
+contract and quote date. A validation or database error rolls back the import.
+[OptionsDX field definitions](https://www.optionsdx.com/option-chain-field-definitions/)
+
 # LSEG option data
 
 ## Refresh the product catalog
