@@ -11,12 +11,10 @@ from .vol_surface import VolSurface, VolSurfaceParameters
 def plot_3d[ParametersT: VolSurfaceParameters](surface: VolSurface[ParametersT]) -> Figure:
     grid = surface.vol_grid
 
-    strikes, maturities = np.meshgrid(
-        grid.strikes, grid.times_to_maturity * 365.0, indexing="ij"
-    )
+    strikes, maturities = np.meshgrid(grid.strikes, grid.times_to_maturity * 365.0, indexing="ij")
 
     observed = grid.implied_vols
-    fitted = surface.fitted_vols
+    fitted = surface.get_fitted_vols()
 
     valid = np.isfinite(observed) & (observed > 0)
 
@@ -48,7 +46,7 @@ def plot_3d[ParametersT: VolSurfaceParameters](surface: VolSurface[ParametersT])
     ax.set_zlabel("Implied volatility")
     ax.zaxis.set_major_formatter(mticker.PercentFormatter(1.0))
     ax.set_title(
-        f"{surface.product_name} — Volatility Surface\n{grid.date} | RMSE: {surface.rmse:.2%}"
+        f"{surface.product_name} — Volatility Surface\n{grid.date} | RMSE: {surface.get_rmse():.2%}"
     )
     ax.view_init(elev=25, azim=-135)
     ax.legend()
@@ -61,7 +59,7 @@ def plot_per_maturity[ParametersT: VolSurfaceParameters](
 ) -> Figure:
     grid = surface.vol_grid
     observed = grid.implied_vols
-    fitted = surface.fitted_vols
+    fitted = surface.get_fitted_vols()
 
     n_maturities = grid.maturity_dates.size
     ncols = min(ncols, n_maturities)
@@ -111,9 +109,7 @@ def plot_per_maturity[ParametersT: VolSurfaceParameters](
             label="ATM",
         )
 
-        rmse = (
-            float(np.sqrt(np.mean((y[valid] - y_hat[valid]) ** 2))) if valid.any() else np.nan
-        )
+        rmse = float(np.sqrt(np.mean((y[valid] - y_hat[valid]) ** 2))) if valid.any() else np.nan
         dtm = round(float(grid.times_to_maturity[j]) * 365.0)
         ax.set_title(f"{grid.maturity_dates[j]} — {dtm} DTM\nRMSE: {rmse:.2%}")
         ax.set_xlabel(xlabel)

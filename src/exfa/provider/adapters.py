@@ -16,6 +16,8 @@ class Adapter[T](Protocol):
 
     def shape_arrow_data(self, table: pa.Table, index: Sequence[str] = ()) -> T: ...
 
+    def pivot(self, frame: T, index: Sequence[str], columns: str, values: str) -> T: ...
+
 
 class PandasAdapter:
     def shape_raw_data(self, raw_data: TableData, index: Sequence[str] = ()) -> pd.DataFrame:
@@ -33,6 +35,17 @@ class PandasAdapter:
         if "date" in index:
             frame["date"] = pd.to_datetime(frame["date"])
         return frame.set_index(list(index)) if index else frame
+
+    def pivot(
+        self, frame: pd.DataFrame, index: Sequence[str], columns: str, values: str
+    ) -> pd.DataFrame:
+        return (
+            frame.pivot(index=list(index), columns=columns, values=values)
+            .reset_index()
+            .rename_axis(columns=None)
+            .sort_values(list(index))
+            .reset_index()
+        )
 
 
 class PolarsAdapter:
@@ -53,3 +66,13 @@ class PolarsAdapter:
         if "date" in index:
             frame = frame.with_columns(pl.col("date").cast(pl.Datetime("us")))
         return frame
+
+    def pivot(
+        self, frame: pl.DataFrame, index: Sequence[str], columns: str, values: str
+    ) -> pl.DataFrame:
+        return frame.pivot(
+            on=columns,
+            index=list(index),
+            values=values,
+            sort_columns=True,
+        ).sort(list(index))

@@ -11,7 +11,12 @@ from sklearn.exceptions import NotFittedError
 lazy import pandas as pd
 lazy import polars as pl
 
-from exfa.utils import TTM
+from exfa import PostgresProvider
+from exfa.config import PostgresTable, tables_registry
+from exfa.utils import TTM, logger
+
+
+class VolGridError(ValueError): ...
 
 
 @dataclass
@@ -100,12 +105,10 @@ class VolGrid:
         )
 
         if grid.is_empty():
-            raise ValueError("No valid implied volatility observations")
+            raise VolGridError("No valid implied volatility observations")
 
         maturities = [
-            column
-            for column in grid.columns
-            if column not in (strike_column, option_type_column)
+            column for column in grid.columns if column not in (strike_column, option_type_column)
         ]
 
         return cls(
@@ -177,9 +180,15 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
         self._ttm_convention = ttm_convention
         self._parameters: ParametersT | None = None
 
-    @property
-    def model_id(self) -> str:
-        return type(self).__name__.lower()
+    @classmethod
+    def model_id(cls) -> str:
+        fullname = cls.__name__.lower()
+
+        if "volsurface" in fullname:
+            idx = fullname.index("volsurface")
+            return fullname[:idx] + "_" + fullname[idx:]
+        else:
+            return fullname
 
     @property
     def product_name(self) -> str:
@@ -235,3 +244,30 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
         if not np.any(mask):
             return float("nan")
         return float(np.sqrt(np.mean(self.get_residuals()[mask] ** 2)))
+
+    def insert_fit_result_into_postgres(
+        self,
+        provider: PostgresProvider[pl.DataFrame],
+        table: PostgresTable = tables_registry.VolFit_Table,
+    ) -> None:
+
+        product_id = provider.find_products(self.product_name)[0]
+        df = pl.DataFrame(
+            data=(
+                (self.vol_grid.date, str(product_id), self.model_id(), name, value)
+                for name, value in self.parameters._asdict().items()
+            ),
+            schema={
+                "date": pl.Date,
+                "product_id": pl.String,
+                "model_id": pl.String,
+                "parameter_name": pl.String,
+                "parameter_value": pl.Float64,
+            },
+            orient="row",
+        )
+        result = provider.insert_dataframe_into_table(table, df)
+        if result.rejected_rows:
+            logger.warning(f"{len(result.rejected_rows)} have been rejected")
+            for row in result.rejected_rows:
+                logger.warning(f"Reason: {row.reason}")

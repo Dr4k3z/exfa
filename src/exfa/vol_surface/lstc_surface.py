@@ -2,20 +2,21 @@ from typing import NamedTuple, override
 
 import numpy as np
 from numpy.typing import NDArray
+from sklearn.exceptions import FitFailedWarning
 
 from exfa.utils import TTM
 
 from .vol_surface import VolGrid, VolSurface, compute_regression_sample
 
 
-class LSTCParameters(NamedTuple):
+class LSCTParameters(NamedTuple):
     vol_level: np.float64
     skew: np.float64
     curvature: np.float64
     term_structure: np.float64
 
 
-class LSTCVolSurface(VolSurface[LSTCParameters]):
+class LSCTVolSurface(VolSurface[LSCTParameters]):
     """
     Level, Skew, Term Structure and Curvature VolSurface.
 
@@ -34,17 +35,17 @@ class LSTCVolSurface(VolSurface[LSTCParameters]):
         self._x_scale = np.ones(2, dtype=np.float64)
 
     @override
-    def _fit(self, vol_grid: VolGrid) -> LSTCParameters:
+    def _fit(self, vol_grid: VolGrid) -> LSCTParameters:
         X, y, _ = compute_regression_sample(vol_grid)
 
         if y.size < 4:
-            raise ValueError("Insufficient volatility observations")
+            raise FitFailedWarning("Insufficient volatility observations")
 
         x_mean = X.mean(axis=0)
         x_scale = X.std(axis=0, ddof=0)
 
         if np.any(x_scale == 0):
-            raise ValueError("Regressors have zero variance")
+            raise FitFailedWarning("Regressors have zero variance")
 
         X_standardized = (X - x_mean) / x_scale
         moneyness = X_standardized[:, 0]
@@ -60,14 +61,14 @@ class LSTCVolSurface(VolSurface[LSTCParameters]):
 
         coefficients, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
         if rank < design.shape[1]:
-            raise ValueError(
+            raise FitFailedWarning(
                 "Cannot uniquely estimate surface parameters: rank-deficient design matrix"
             )
 
         self._x_mean = x_mean
         self._x_scale = x_scale
 
-        return LSTCParameters(
+        return LSCTParameters(
             vol_level=np.float64(coefficients[0]),
             skew=np.float64(coefficients[1]),
             curvature=np.float64(coefficients[2]),
