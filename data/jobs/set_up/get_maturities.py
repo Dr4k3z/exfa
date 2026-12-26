@@ -3,6 +3,8 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
 from datetime import date as Date
+from itertools import batched
+from math import ceil
 from typing import cast
 
 import polars as pl
@@ -113,12 +115,9 @@ def parse_args() -> Namespace:
     parser = ArgumentParser(description="Load LSEG option maturity dates into PostgreSQL.")
     parser.add_argument("--products", "--product", help="Exact product name in PostgreSQL")
     parser.add_argument(
-        "--year", type=int, required=True, help="Year of the monthly expiries, e.g. 2027"
+        "--year", type=int, default=2027, help="Year of the monthly expiries, e.g. 2027"
     )
-    args = parser.parse_args()
-    if not 1 <= args.year <= 9999:
-        parser.error("--year must be between 1 and 9999.")
-    return args
+    return parser.parse_args()
 
 
 def str_column(frame: pl.DataFrame, name: str) -> list[str]:
@@ -128,9 +127,19 @@ def str_column(frame: pl.DataFrame, name: str) -> list[str]:
     return cast(list[str], column.drop_nulls().to_list())
 
 
-def get_usd_product_names(postgres_provider: PostgresProvider[pl.DataFrame]) -> list[str]:
-    products = postgres_provider.get_products()
-    return str_column(products.filter(pl.col("underlying_currency") == "US Dollar"), "name")
+def get_usd_product_names(provider: PostgresProvider[pl.DataFrame]) -> list[str]:
+    query = """
+        SELECT name, count(*) 
+        FROM lseg.maturities 
+        RIGHT JOIN lseg.products
+        ON maturities.product_id = products.product_id 
+        GROUP BY name
+        HAVING count(*) < 2
+        ORDER BY count(*);
+    """
+
+    frame = provider.read_query(query)
+    return str_column(frame, "name")
 
 
 def main() -> None:
@@ -149,12 +158,24 @@ def main() -> None:
             Product.from_db_row(row)
             for row in postgres.get_products(product_ids).iter_rows(named=True)
         ]
-        maturities = load_maturities(products, args.year, Date.today())
-        saved = save_maturities(postgres, maturities)
-    logger.info(
-        f"Inserted {saved:,} new maturities in {tables_registry.Maturities_Table.qualified_name} "
-        f"from {len(maturities):,} discovered maturities"
-    )
+
+        batch_size = 10
+        n_batches = ceil(len(products) / batch_size)
+
+        for idx, batch in enumerate(batched(products, batch_size, strict=False), start=1):
+            logger.info(
+                f"[{idx}/{n_batches}] Fetching maturities for "
+                f"{', '.join(product.name for product in batch)}"
+            )
+
+            maturities = load_maturities(batch, args.year, Date.today())
+            saved = save_maturities(postgres, maturities)
+
+            logger.info(
+                f"Inserted {saved:,} new maturities in "
+                f"{tables_registry.Maturities_Table.qualified_name} "
+                f"from {len(maturities):,} discovered maturities"
+            )
 
 
 if __name__ == "__main__":

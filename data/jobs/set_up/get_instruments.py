@@ -29,9 +29,7 @@ ARCHIVE_FIELDS = ("TRDPRC_1", "THEO_VALUE", "IMP_VOLT")
 ARCHIVE_UNIVERSE_NOT_FOUND = "TS.Interday.UserRequestError.70005"
 
 
-def parse_listed_instrument(
-    maturity: Maturity, hit: Mapping[str, object]
-) -> Instrument | None:
+def parse_listed_instrument(maturity: Maturity, hit: Mapping[str, object]) -> Instrument | None:
     """
     Validate an eligible option quote against its stored maturity and exercise type.
     """
@@ -88,9 +86,7 @@ def build_instruments(
     return [item for _, item in instruments.values() if item.strike in strikes]
 
 
-def format_archived_opra_ric(
-    root: str, expiry: Date, strike: Decimal, side: OptionType
-) -> str:
+def format_archived_opra_ric(root: str, expiry: Date, strike: Decimal, side: OptionType) -> str:
     """
     Format a standard expired OPRA option with a strike below 10,000.
     """
@@ -200,17 +196,13 @@ def load_instruments(
                 expiry = maturity.maturity_date
                 if expiry < today:
                     if opra_root is None:
-                        logger.warning(
-                            f"{ric}: use --opra-root to look up expired expiry {expiry}"
-                        )
+                        logger.warning(f"{ric}: use --opra-root to look up expired expiry {expiry}")
                         continue
                     selected = load_archived_instruments(
                         provider, maturity, opra_root, archive_strikes, max_strikes
                     )
                 else:
-                    hits = provider.request_option_contracts(
-                        ric, expiry, expiry, exact_rics=True
-                    )
+                    hits = provider.request_option_contracts(ric, expiry, expiry, exact_rics=True)
                     selected = build_instruments(
                         maturity,
                         provider.enrich_option_exercise_styles(hits[ric]),
@@ -267,9 +259,7 @@ def parse_args() -> Namespace:
         metavar="YYYY-MM-DD",
         help="Exact maturity date in PostgreSQL",
     )
-    expiry_filter.add_argument(
-        "--year", type=int, help="Standard US monthly expiries in this year"
-    )
+    expiry_filter.add_argument("--year", type=int, help="Standard US monthly expiries in this year")
     parser.add_argument(
         "--opra-root", help="OPRA root for expired standard US equity or ETF options"
     )
@@ -295,9 +285,7 @@ def parse_args() -> Namespace:
     args.archive_strikes = []
     if args.opra_root is not None:
         if not args.product or (args.year is None and args.maturity_date is None):
-            parser.error(
-                "--opra-root requires --product and either --year or --maturity-date."
-            )
+            parser.error("--opra-root requires --product and either --year or --maturity-date.")
         if not args.opra_root.isascii() or not args.opra_root.isalnum():
             parser.error("--opra-root must contain only ASCII letters and digits.")
         args.opra_root = args.opra_root.upper()
@@ -316,42 +304,97 @@ def parse_args() -> Namespace:
     return args
 
 
+def find_maturities_with_no_instruments(
+    provider: PostgresProvider[pl.DataFrame],
+    product_ids: Sequence[UUID] | None = None,
+    min_maturity_date: Date | None = None,
+    max_maturity_date: Date | None = None,
+) -> list[UUID]:
+    query = """
+        SELECT m.maturity_id::TEXT AS maturity_id
+        FROM lseg.maturities AS m
+        WHERE (
+            %(product_ids)s::UUID[] IS NULL
+            OR m.product_id = ANY(%(product_ids)s::UUID[])
+        )
+        AND (
+            %(min_maturity_date)s::DATE IS NULL
+            OR m.maturity_date >= %(min_maturity_date)s::DATE
+        )
+        AND (
+            %(max_maturity_date)s::DATE IS NULL
+            OR m.maturity_date <= %(max_maturity_date)s::DATE
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM lseg.instruments AS i
+            WHERE i.maturity_id = m.maturity_id
+        )
+        ORDER BY m.product_id, m.maturity_date
+    """
+
+    df = provider.read_query(
+        query,
+        {
+            "product_ids": (list(product_ids) if product_ids is not None else None),
+            "min_maturity_date": min_maturity_date,
+            "max_maturity_date": max_maturity_date,
+        },
+    )
+
+    return [UUID(value) for value in df["maturity_id"].to_list()]
+
+
 def main() -> None:
     args = parse_args()
+
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_ids = (
-            postgres.find_products(args.product) if args.product is not None else None
-        )
+        product_ids = postgres.find_products(args.product) if args.product is not None else None
+
         if product_ids == []:
             logger.warning(f"No stored product named {args.product!r}")
             return
-        maturity_ids = None
+
         first_expiry = last_expiry = args.maturity_date
+
         if args.year is not None:
-            first_expiry, last_expiry = Date(args.year, 1, 1), Date(args.year, 12, 31)
-        if product_ids is not None or first_expiry is not None:
-            maturity_ids = postgres.find_maturities(
-                product_ids,
-                min_maturity_date=first_expiry,
-                max_maturity_date=last_expiry,
-            )
+            first_expiry = Date(args.year, 1, 1)
+            last_expiry = Date(args.year, 12, 31)
+
+        if first_expiry is None:
+            first_expiry = Date(2027, 1, 1)
+
+        maturity_ids = find_maturities_with_no_instruments(
+            postgres,
+            product_ids=product_ids,
+            min_maturity_date=first_expiry,
+            max_maturity_date=last_expiry,
+        )
+
+        if not maturity_ids:
+            logger.info("No matching maturities need instruments")
+            return
+
         maturity_rows = postgres.get_maturities(maturity_ids)
+
         if args.year is not None:
             monthly_expiries = [
                 compute_us_monthly_expiry(args.year, month) for month in range(1, 13)
             ]
-            maturity_rows = maturity_rows.filter(
-                pl.col("maturity_date").is_in(monthly_expiries)
-            )
+
+            maturity_rows = maturity_rows.filter(pl.col("maturity_date").is_in(monthly_expiries))
+
         if maturity_rows.is_empty():
-            logger.info("No matching maturities need instruments")
+            logger.info("No matching monthly maturities need instruments")
             return
+
         products = {
             row["product_id"]: Product.from_db_row(row)
             for row in postgres.get_products(
                 [UUID(value) for value in maturity_rows["product_id"].unique()]
             ).iter_rows(named=True)
         }
+
         maturities = [
             Maturity.model_construct(
                 maturity_id=UUID(row["maturity_id"]),
@@ -361,12 +404,15 @@ def main() -> None:
             for row in maturity_rows.iter_rows(named=True)
         ]
 
+        logger.info(f"Found {len(maturities):,} maturities without instruments")
+
         instruments = load_instruments(
             maturities,
             args.max_strikes,
             opra_root=args.opra_root,
             archive_strikes=args.archive_strikes,
         )
+
         save_instruments(postgres, instruments)
 
     logger.info(f"Saved {len(instruments):,} instruments")
