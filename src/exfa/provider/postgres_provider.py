@@ -817,3 +817,107 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return self._adapter.pivot(
             frame, index=("date", "product_id"), columns="parameter_name", values="parameter_value"
         )
+
+    @log_method
+    def get_bracketing_maturities(
+        self,
+        product_ids: UUID | Sequence[UUID],
+        ref_date: Date,
+        tenors: Sequence[int] = (20, 60, 90, 120, 240),
+    ) -> T:
+        """
+        Read the quoted maturity brackets and their annualized ATM variances.
+
+        For each expiry, average valid IVs at the strike nearest the underlying
+        close, breaking strike ties toward the lower strike. Convert percentage
+        IVs to decimals before squaring.
+        """
+
+        if any(tenor <= 0 for tenor in tenors):
+            raise ValueError("Tenors must be strictly positive")
+
+        query = sql.SQL("""
+            WITH atm_quotes AS (
+                SELECT DISTINCT ON (m.product_id, m.maturity_date)
+                    m.product_id,
+                    m.maturity_id,
+                    m.maturity_date,
+                    AVG(r.implied_volatility / 100.0) AS atm_volatility
+                FROM {maturities} AS m
+                JOIN {prices} AS p ON p.product_id = m.product_id
+                    AND p.date = %(ref_date)s
+                JOIN {instruments} AS i ON i.maturity_id = m.maturity_id
+                JOIN {quotes} AS r ON r.instrument_id = i.instrument_id
+                    AND r.date = p.date
+                WHERE m.product_id = ANY(%(ids)s::UUID[])
+                    AND m.maturity_date > %(ref_date)s
+                    AND p.close > 0 AND p.close < 'Infinity'
+                    AND r.implied_volatility > 0 AND r.implied_volatility < 'Infinity'
+                GROUP BY m.product_id, m.maturity_id, m.maturity_date, i.strike, p.close
+                ORDER BY m.product_id, m.maturity_date,
+                    ABS(i.strike::DOUBLE PRECISION - p.close), i.strike
+            ),
+            targets AS (
+                SELECT
+                    p.product_id,
+                    t.tenor,
+                    %(ref_date)s::DATE + t.tenor AS target_date
+                FROM UNNEST(%(ids)s::UUID[]) AS p(product_id)
+                CROSS JOIN UNNEST(%(tenors)s::INTEGER[]) AS t(tenor)
+            )
+            SELECT
+                t.product_id,
+                t.tenor,
+                t.target_date,
+                prev.maturity_id AS prev_maturity_id,
+                prev.maturity_date AS prev_maturity_date,
+                prev.atm_volatility ^ 2 AS prev_variance,
+                nxt.maturity_id AS next_maturity_id,
+                nxt.maturity_date AS next_maturity_date,
+                nxt.atm_volatility ^ 2 AS next_variance,
+                following.maturity_id AS following_maturity_id,
+                following.maturity_date AS following_maturity_date,
+                following.atm_volatility ^ 2 AS following_variance
+            FROM targets AS t
+            LEFT JOIN LATERAL (
+                SELECT maturity_id, maturity_date, atm_volatility
+                FROM atm_quotes
+                WHERE product_id = t.product_id
+                    AND maturity_date <= t.target_date
+                ORDER BY maturity_date DESC
+                LIMIT 1
+            ) AS prev ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT maturity_id, maturity_date, atm_volatility
+                FROM atm_quotes
+                WHERE product_id = t.product_id
+                    AND maturity_date >= t.target_date
+                ORDER BY maturity_date ASC
+                LIMIT 1
+            ) AS nxt ON TRUE
+
+            LEFT JOIN LATERAL (
+                SELECT maturity_id, maturity_date, atm_volatility
+                FROM atm_quotes
+                WHERE product_id = t.product_id
+                    AND prev.maturity_id IS NULL
+                    AND maturity_date > nxt.maturity_date
+                ORDER BY maturity_date ASC
+                LIMIT 1
+            ) AS following ON TRUE
+
+            ORDER BY t.product_id, t.tenor
+        """).format(
+            maturities=tables_registry.Maturities_Table.identifier,
+            prices=tables_registry.EquityPrices_Table.identifier,
+            instruments=tables_registry.Instruments_Table.identifier,
+            quotes=tables_registry.OptionReferenceData_Table.identifier,
+        )
+
+        params = {
+            "ids": self.normalize_filter(product_ids, UUID),
+            "ref_date": ref_date,
+            "tenors": list(tenors),
+        }
+
+        return self.read_query(query, params)
