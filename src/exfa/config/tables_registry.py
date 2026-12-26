@@ -29,6 +29,19 @@ OptionReferenceData_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_data"
 )
 
+OptionsDXProducts_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="products"
+)
+OptionsDXMaturities_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="maturities"
+)
+OptionsDXInstruments_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="instruments"
+)
+OptionsDXReferenceData_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="ref_data"
+)
+
 EquityPrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_prices"
 )
