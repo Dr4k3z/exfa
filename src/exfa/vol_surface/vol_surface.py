@@ -16,6 +16,9 @@ from exfa.config import PostgresTable, tables_registry
 from exfa.utils import TTM, logger
 
 
+class VolGridError(ValueError): ...
+
+
 @dataclass
 class VolGrid:
     date: Date
@@ -102,7 +105,7 @@ class VolGrid:
         )
 
         if grid.is_empty():
-            raise ValueError("No valid implied volatility observations")
+            raise VolGridError("No valid implied volatility observations")
 
         maturities = [
             column for column in grid.columns if column not in (strike_column, option_type_column)

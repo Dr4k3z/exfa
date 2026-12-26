@@ -233,9 +233,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return sql.SQL(", ").join(map(sql.Identifier, selected))
 
     @staticmethod
-    def normalize_filter[V](
-        values: V | Sequence[V] | None, scalar_type: type[V]
-    ) -> list[V] | None:
+    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
         if values is None:
             return None
         if isinstance(values, scalar_type):
@@ -264,20 +262,14 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (
-            (conflict_columns,)
-            if isinstance(conflict_columns, str)
-            else tuple(conflict_columns)
-        )
+        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns}
-            if isinstance(immutable_columns, str)
-            else set(immutable_columns)
+            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -326,9 +318,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(
-                        sql.SQL(", ").join(assignments)
-                    )
+                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -369,9 +359,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(
-                *(sql.Identifier(table.schema, table.base) for table in tables)
-            )
+            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
 
         connection = self.connection
 
@@ -466,9 +454,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             self.build_projection(EquityTRBC, columns),
             tables_registry.EquityTRBC_Table.identifier,
         )
-        return self.read_query(
-            query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)}
-        )
+        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
 
     @log_method
     def get_value_fundamentals(
@@ -619,9 +605,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError(
-                "Minimum maturity date must be on or before maximum maturity date"
-            )
+            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
 
         query = sql.SQL("""
             SELECT maturity_id
@@ -804,3 +788,32 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         }
 
         return self.read_query(query, params)
+
+    @log_method
+    def get_fitted_volsurface(
+        self, product_ids: UUID | Sequence[UUID], start_date: Date, end_date: Date, model_id: str
+    ) -> T:
+        query = sql.SQL("""
+            SELECT
+                date,
+                product_id,
+                parameter_name,
+                parameter_value
+            FROM {}
+            WHERE date BETWEEN %(start_date)s AND %(end_date)s
+                AND product_id = ANY(%(ids)s::UUID[])
+                AND model_id = %(model_id)s
+            ORDER BY date, product_id, parameter_name
+        """).format(tables_registry.VolFit_Table.identifier)
+
+        params = {
+            "start_date": start_date,
+            "end_date": end_date,
+            "ids": self.normalize_filter(product_ids, UUID),
+            "model_id": model_id,
+        }
+
+        frame = self.read_query(query, params)
+        return self._adapter.pivot(
+            frame, index=("date", "product_id"), columns="parameter_name", values="parameter_value"
+        )
