@@ -108,7 +108,9 @@ class VolGrid:
             raise VolGridError("No valid implied volatility observations")
 
         maturities = [
-            column for column in grid.columns if column not in (strike_column, option_type_column)
+            column
+            for column in grid.columns
+            if column not in (strike_column, option_type_column)
         ]
 
         return cls(

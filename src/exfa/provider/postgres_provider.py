@@ -791,7 +791,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
     @log_method
     def get_fitted_volsurface(
-        self, product_ids: UUID | Sequence[UUID], start_date: Date, end_date: Date, model_id: str
+        self,
+        product_ids: UUID | Sequence[UUID],
+        start_date: Date,
+        end_date: Date,
+        model_id: str,
     ) -> T:
         query = sql.SQL("""
             SELECT
@@ -815,7 +819,10 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         frame = self.read_query(query, params)
         return self._adapter.pivot(
-            frame, index=("date", "product_id"), columns="parameter_name", values="parameter_value"
+            frame,
+            index=("date", "product_id"),
+            columns="parameter_name",
+            values="parameter_value",
         )
 
     @log_method
