@@ -8,14 +8,14 @@ from exfa.utils import TTM
 from .vol_surface import VolGrid, VolSurface, compute_regression_sample
 
 
-class LSTCParameters(NamedTuple):
+class LSCTParameters(NamedTuple):
     vol_level: np.float64
     skew: np.float64
     curvature: np.float64
     term_structure: np.float64
 
 
-class LSTCVolSurface(VolSurface[LSTCParameters]):
+class LSCTVolSurface(VolSurface[LSCTParameters]):
     """
     Level, Skew, Term Structure and Curvature VolSurface.
 
@@ -34,7 +34,7 @@ class LSTCVolSurface(VolSurface[LSTCParameters]):
         self._x_scale = np.ones(2, dtype=np.float64)
 
     @override
-    def _fit(self, vol_grid: VolGrid) -> LSTCParameters:
+    def _fit(self, vol_grid: VolGrid) -> LSCTParameters:
         X, y, _ = compute_regression_sample(vol_grid)
 
         if y.size < 4:
@@ -67,7 +67,7 @@ class LSTCVolSurface(VolSurface[LSTCParameters]):
         self._x_mean = x_mean
         self._x_scale = x_scale
 
-        return LSTCParameters(
+        return LSCTParameters(
             vol_level=np.float64(coefficients[0]),
             skew=np.float64(coefficients[1]),
             curvature=np.float64(coefficients[2]),
