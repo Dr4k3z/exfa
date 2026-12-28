@@ -42,3 +42,13 @@ EquityFundamentals_Table = PostgresTable(
 VolFit_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="vol_surface_fit"
 )
+
+DoltForwardPrice_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.DOLT_VOLATILITIES, base="forwardprice"
+)
+DoltVolatility_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.DOLT_VOLATILITIES, base="volatility"
+)
+DoltTransferStage_Table = PostgresTable(
+    database=Database.EXFA, schema="pg_temp", base="dolt_transfer_stage"
+)

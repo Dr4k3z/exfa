@@ -222,6 +222,7 @@ __marimo__/
 # custom - never push notebooks
 data/lseg/
 data/optionsDX/
+volatilities/
 *.ipynb
 /test/*
 test/test_postgres_provider.py
