@@ -94,6 +94,9 @@ def parse_observations(
                 rejected += 1
                 logger.debug(f"Invalid observation for {payload.ric}: {error}")
                 continue
+            if observation.implied_volatility is None:
+                rejected += 1
+                continue
 
             if start_date <= observation.date <= end_date:
                 observations.append(observation)

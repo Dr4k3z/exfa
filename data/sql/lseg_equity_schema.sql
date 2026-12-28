@@ -3,7 +3,7 @@ BEGIN;
 CREATE SCHEMA IF NOT EXISTS lseg;
 
 CREATE TABLE IF NOT EXISTS lseg.equity_trbc (
-    product_id UUID PRIMARY KEY REFERENCES lseg.products(product_id),
+    product_id UUID PRIMARY KEY REFERENCES catalog.products(product_id),
     country_of_headquarters TEXT,
     trbc_economic_sector_name TEXT,
     trbc_business_sector_name TEXT,
@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS lseg.equity_trbc (
 
 CREATE TABLE IF NOT EXISTS lseg.equity_fundamentals (
     date DATE NOT NULL,
-    product_id UUID NOT NULL REFERENCES lseg.products(product_id),
+    product_id UUID NOT NULL REFERENCES catalog.products(product_id),
 
     revenue DOUBLE PRECISION,
     market_cap DOUBLE PRECISION,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS lseg.equity_fundamentals (
 
 CREATE TABLE IF NOT EXISTS lseg.equity_prices (
     date date,
-    product_id UUID REFERENCES lseg.products(product_id),
+    product_id UUID REFERENCES catalog.products(product_id),
     close double precision,
     high double precision,
     low double precision,

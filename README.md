@@ -68,28 +68,31 @@ available for LSEG fields outside the convenience methods.
 
 ### Read stored LSEG data from PostgreSQL
 
-Initialize a fresh database with the versioned LSEG schema. Use a PostgreSQL
-role that can create the schema and tables, with the target database selected
-through libpq settings such as `PGDATABASE`.
+Initialize a fresh database with the shared catalog and LSEG equity schema.
+Use a PostgreSQL role that can create the schemas and tables, with the target
+database selected through libpq settings such as `PGDATABASE`. For option data
+and legacy database upgrades, see the [database setup guide](data/README.md).
 
 ```sh
-psql -X -v ON_ERROR_STOP=1 -f data/lseg_schema.sql
+psql -X -v ON_ERROR_STOP=1 \
+  -f data/sql/catalog_schema.sql \
+  -f data/sql/lseg_equity_schema.sql
 ```
 
-The schema creates the primary keys used by the ingestion jobs' upserts.
-The ingestion jobs populate `lseg.ref_prices`, `lseg.value_fundamentals`, and
-`lseg.equity_classification`. Set `POSTGRES_DATABASE`, `POSTGRES_USER`, and
+The ingestion jobs populate `lseg.equity_prices`, `lseg.equity_fundamentals`, and
+`lseg.equity_trbc`. Set `POSTGRES_DATABASE`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` in the environment or the project-root `.env`.
 
 ```python
 from exfa import PostgresProvider
 
 with PostgresProvider() as postgres:
-    prices = postgres.get_reference_prices("ENI.MI")
-    fundamentals = postgres.get_value_fundamentals("ENI.MI")
-    classifications = postgres.get_equity_classifications("ENI.MI")
+    product_ids = postgres.find_products("ENI")
+    prices = postgres.get_reference_underlying_prices(product_ids)
+    fundamentals = postgres.get_value_fundamentals(product_ids)
+    classifications = postgres.get_equity_trbc(product_ids)
 
-panel = prices.join(fundamentals, how="left", validate="one_to_one")
+panel = prices.merge(fundamentals, on=["date", "product_id"], how="left", validate="one_to_one")
 ```
 
 `read_query()` uses Arrow-compatible result types. Text, dates, booleans,

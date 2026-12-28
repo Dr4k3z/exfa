@@ -222,10 +222,12 @@ __marimo__/
 # custom - never push notebooks
 data/lseg/
 data/optionsDX/
+volatilities/
 *.ipynb
-/test/*
+/test/unit_tests/
 test/test_postgres_provider.py
 test/test_lseg_adapters.py
 *.png
 *.pdf
 *.csv
+*.DS_Store

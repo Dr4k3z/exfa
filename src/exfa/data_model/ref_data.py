@@ -32,7 +32,7 @@ class RefData(DataModel):
     theo: float | None = Field(default=None, validation_alias="THEO_VALUE")
 
     # Volatilities
-    implied_volatility: FiniteFloat = Field(validation_alias="IMP_VOLT")
+    implied_volatility: FiniteFloat | None = Field(validation_alias="IMP_VOLT")
     implied_volatility_ask: float | None = Field(default=None, validation_alias="IMP_VOLTA")
     implied_volatility_bid: float | None = Field(default=None, validation_alias="IMP_VOLTB")
 

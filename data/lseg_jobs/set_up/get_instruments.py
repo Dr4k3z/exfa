@@ -241,11 +241,13 @@ def save_instruments(
         )
         ON CONFLICT (maturity_id, strike, option_type) DO UPDATE SET
             instrument_name = EXCLUDED.instrument_name,
+            exercise_type = COALESCE(existing.exercise_type, EXCLUDED.exercise_type),
+            currency = COALESCE(existing.currency, EXCLUDED.currency),
             lseg_ric = CASE
                 WHEN (existing.lseg_ric IS NULL
                     OR existing.lseg_ric = split_part(EXCLUDED.lseg_ric, '^', 1)
                 )
-                    AND existing.exercise_type = EXCLUDED.exercise_type
+                    AND (existing.exercise_type IS NULL OR existing.exercise_type = EXCLUDED.exercise_type)
                     AND (existing.currency IS NULL OR EXCLUDED.currency IS NULL
                         OR existing.currency = EXCLUDED.currency)
                 THEN EXCLUDED.lseg_ric

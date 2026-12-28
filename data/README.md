@@ -1,28 +1,107 @@
+# Option data
+
+## Set up or migrate the shared catalog
+
+The [catalog schema](sql/catalog_schema.sql) owns products, maturities, and
+standard option instruments. Product names are unique in the catalog.
+Maturities are unique per product and expiry. Instruments are unique per
+maturity, decimal strike, and call/put side. Source symbols can be mapped to
+an existing product in `catalog.product_symbols`.
+
+For a fresh database, apply the schemas in dependency order.
+
+```sh
+psql -X -d exfa -v ON_ERROR_STOP=1 \
+  -f data/sql/catalog_schema.sql \
+  -f data/sql/lseg_option_schema.sql \
+  -f data/sql/optionsDX_option_schema.sql \
+  -f data/sql/dolt_option_schema.sql \
+  -f data/sql/lseg_equity_schema.sql \
+  -f data/sql/lseg_vol_surface_fit_schema.sql
+```
+
+For an existing ExFa database, run the
+[catalog migration](sql/migrations/001_shared_catalog.sql) before using the updated
+jobs or provider. Run it from the repository root. If you already applied
+the catalog schema, the migration moves the empty tables to
+`catalog_before_migration` in the same transaction. It stops if those
+tables contain rows or have unexpected dependencies.
+
+```sh
+psql -X -d exfa -v ON_ERROR_STOP=1 -f data/sql/migrations/001_shared_catalog.sql
+uv run data/dolt_jobs/dolt_transfer_volatilities.py --catalog-only
+```
+
+The migration moves the existing LSEG catalog relations with their UUIDs and
+foreign keys, remaps OptionsDX quotes to shared instruments, and retains the
+legacy OptionsDX catalog tables for verification. The Dolt backfill runs in
+date chunks after the migration and works directly from the raw PostgreSQL
+tables. It can be rerun for a subset of dates after resolving source symbols.
+
+The provider's catalog lookups return shared IDs. `get_reference_data` and
+`get_vols_grid` accept those IDs with `schema=Schema.LSEG`,
+`Schema.OPTIONS_DX`, or `Schema.DOLT`. Use `find_instruments` to look up IDs
+by their canonical names.
+
+## Import OptionsDX end-of-day data
+
+Apply the [OptionsDX schema](sql/optionsDX_option_schema.sql) to the database with
+the shared catalog, then pass extracted files or directories.
+
+```sh
+psql -X -d exfa -v ON_ERROR_STOP=1 -f data/sql/optionsDX_option_schema.sql
+uv run data/optionsDX_jobs/import_optionsdx.py data/optionsDX/
+uv run data/optionsDX_jobs/import_optionsdx.py --product NVDA data/optionsDX/nvda_eod_2022q[1-4]-*
+```
+
+The job reads comma-delimited `.csv` and `.txt` files recursively and infers
+tickers from names such as `nvda_eod_202201.txt`. Use `--product` to assign a
+set of files to a single catalog product and `--currency` and `--exercise-type`
+to override the USD and American defaults. Existing source mappings and exact
+catalog names are used first. Pass `--create-products` to admit new tickers.
+
+The job inserts missing expiries and instruments into the shared catalog,
+including expired contracts. It keeps existing IDs for matching terms.
+Each populated call or put becomes a reference observation in
+`optionsdx.ref_data`. The provider's last-trade price maps to `close_price`,
+and implied volatility is converted from decimal to percent to match the LSEG
+format. Missing implied volatility stays NULL. Reruns upsert observations by
+contract and quote date. A validation or database error rolls back the import.
+[OptionsDX field definitions](https://www.optionsdx.com/option-chain-field-definitions/)
+
 # LSEG option data
 
 ## Refresh the product catalog
 
-With an authenticated LSEG session and the [option schema](option_data_schema.sql)
-applied, refresh Apple and Nvidia in PostgreSQL from the repository root.
+With an authenticated LSEG session and the [LSEG option schema](sql/lseg_option_schema.sql)
+applied, refresh EURO STOXX 50 constituents in PostgreSQL from the repository root.
 
 ```sh
-uv run data/jobs/get_products.py
+uv run data/lseg_jobs/set_up/get_products.py
 ```
 
-Set `--rics` to replace the default list, for example
-`uv run data/jobs/get_products.py --rics MSFT.O AMZN.O`. The job keeps the full
-RIC in `underlying_ric` and uses its root as the product name, such as `AAPL`
-for `AAPL.O`. It refreshes the venue, asset category, and currency reported
-by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
+Use `--index-components` for an explicit constituent chain or `--rics` to
+refresh exact quote RICs. Choose one option per run.
+
+```sh
+uv run data/lseg_jobs/set_up/get_products.py --index-components '0#.SPX'
+uv run data/lseg_jobs/set_up/get_products.py --index-components '0#.STOXX50E'
+uv run data/lseg_jobs/set_up/get_products.py --rics .SPX .STOXX50E
+```
+
+The last command catalogs the two indices themselves. The job keeps the full
+RIC in `underlying_ric` and derives the product name from it, such as `AAPL`
+for `AAPL.O` or `.SPX` for the index. It refreshes the venue, asset category, and
+currency reported by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
 retain stored metadata when a field is missing from a fresh response.
 
 ## Refresh the maturity catalog
 
-After applying the option schema and populating `lseg.products`, run:
+After applying the option schema and populating `catalog.products`, run:
 
 ```sh
-uv run data/jobs/set_up/get_maturities.py --year 2027
-uv run data/jobs/set_up/get_maturities.py --product AAPL --year 2027
+uv run data/lseg_jobs/set_up/get_maturities.py --year 2027
+uv run data/lseg_jobs/set_up/get_maturities.py --product AAPL --year 2027
 ```
 
 The job generates 12 standard US monthly expiry dates per year, accounting
@@ -33,13 +112,13 @@ preserve the existing maturity UUIDs.
 
 ## Refresh the instrument catalog
 
-Apply the current [option schema](option_data_schema.sql), then run the
-instrument job after populating `lseg.maturities`.
+Apply the current [LSEG option schema](sql/lseg_option_schema.sql), then run the
+instrument job after populating `catalog.maturities`.
 
 ```sh
-uv run data/jobs/set_up/get_instruments.py
-uv run data/jobs/set_up/get_instruments.py --max-strikes 100
-uv run data/jobs/set_up/get_instruments.py --product AAPL --maturity-date 2026-12-18
+uv run data/lseg_jobs/set_up/get_instruments.py
+uv run data/lseg_jobs/set_up/get_instruments.py --max-strikes 100
+uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --maturity-date 2026-12-18
 ```
 
 Use `--product` with an exact stored product name and `--maturity-date` with
@@ -48,7 +127,7 @@ an exact expiry in `YYYY-MM-DD` format. Either filter can be used on its own.
 By default the job loads all positive strike levels with a call or put quote
 for each selected maturity. When set, `--max-strikes`
 takes the lowest distinct strike levels per maturity and includes both sides wherever quoted. The job
-stores validated instruments in `lseg.instruments`. The `name` column holds
+stores validated instruments in `catalog.instruments`. The `instrument_name` column holds
 the computed contract name, such as `AAPL 2026-12-18 250 C`. The job
 also stores the exercise type (`A` or `E`), currency when available, and the
 exact `lseg_ric` from the selected LSEG listing. The job prefers standard listings.
@@ -67,10 +146,10 @@ inclusive and bounds the search. Use the actual OPRA root for the product.
 [LSEG archived options guide](https://developers.lseg.com/en/article-catalog/article/finding-expired-options-and-backtesting-a-short-iron-condor-stra)
 
 ```sh
-uv run data/jobs/set_up/get_maturities.py --product QQQ --year 2022
-uv run data/jobs/set_up/get_instruments.py --product QQQ --year 2022 \
+uv run data/lseg_jobs/set_up/get_maturities.py --product QQQ --year 2022
+uv run data/lseg_jobs/set_up/get_instruments.py --product QQQ --year 2022 \
   --opra-root QQQ --strike-range 300 380 1
-uv run data/jobs/get_reference_data.py --product QQQ --maturity-date 2022-01-21 \
+uv run data/lseg_jobs/get_reference_data.py --product QQQ --maturity-date 2022-01-21 \
   --start-date 2022-01-10 --end-date 2022-01-21
 ```
 
@@ -116,7 +195,7 @@ uv run data/jobs/get_option_data.py --output data/lseg/options/2026-12-08 \
   --start-date 2026-12-08 --end-date 2026-12-08
 ```
 
-To write to PostgreSQL, apply [the option schema](option_data_schema.sql) in
+To write to PostgreSQL, apply the [LSEG option schema](sql/lseg_option_schema.sql) in
 the target database and select `--postgres` in place of `--output`. The schema
 can also be applied to a database with the existing product, maturity, and
 instrument tables. The job uses the usual `POSTGRES_DATABASE`, `POSTGRES_USER`,
@@ -172,3 +251,48 @@ historical instrument source such as LSEG Tick History.
 The catalog includes calls and puts with positive strikes. The job reports
 zero strikes and entries without a call or put side, including complex FLEX
 combinations.
+
+## Import the Dolt volatilities dataset
+
+Run the transfer with the Dolt CLI on your PATH and set `POSTGRES_DATABASE`,
+`POSTGRES_USER`, and `POSTGRES_PASSWORD` in the environment or project-root
+`.env`. The job reads the committed HEAD of the local `volatilities/`
+repository and applies the [Dolt schema](sql/dolt_option_schema.sql)
+after the shared catalog is available.
+The PostgreSQL role needs permission to create the schema and its objects.
+
+```sh
+uv run data/dolt_jobs/dolt_transfer_volatilities.py
+```
+
+By default, the job transfers the full history in seven-calendar-day chunks.
+Set `--start-date` and `--end-date` for an inclusive range, `--chunk-days` to
+adjust memory use, or `--dolt-dir` to point to a different local clone.
+
+```sh
+uv run data/dolt_jobs/dolt_transfer_volatilities.py \
+  --start-date 2026-12-01 --end-date 2026-12-07 --chunk-days 1
+```
+
+Dolt exports one temporary Parquet file at a time. Polars reads the file and
+the job uses PostgreSQL COPY followed by an upsert into
+`dolt.forwardprice` and `dolt.volatility`. Each
+chunk commits independently. Rerunning the same range updates changed rows
+by their source keys, and existing rows missing from the source are retained.
+The normalized `dolt.ref_data` and `dolt.forward_prices` views expose catalog
+instrument and maturity IDs, respectively. `dolt.ref_data` returns the implied
+volatilities in percent. `dolt.smile` retains the source layout and units.
+
+Dolt imports register exact symbol matches automatically. For a symbol that
+differs from the canonical name, insert its approved mapping before rerunning
+the relevant chunks. For example, after verifying the product identity:
+
+```sql
+INSERT INTO catalog.product_symbols (source, symbol, product_id)
+SELECT 'dolt', 'BRK.B', product_id FROM catalog.products WHERE name = 'BRKb';
+```
+
+Each catalog product can have one Dolt symbol so its canonical observations
+have a unique instrument and date. Unmapped quotes remain available in the
+raw tables. Use `--create-products` to register unmapped symbols as separate
+catalog products after reviewing the aliases.
