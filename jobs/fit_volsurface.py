@@ -11,11 +11,19 @@ lazy import polars as pl
 from exfa.config import TradingCalendar, tables_registry
 from exfa.provider import PolarsAdapter, PostgresProvider
 from exfa.utils import get_last_trading_day, get_trading_days, logger
-lazy from exfa.vol_surface import LSCTVolSurface, LSTVolSurface, VolGrid, VolGridError
+lazy from exfa.vol_modelling.vol_surface import (
+    LSCTVolSurface,
+    LSTVolSurface,
+    VolGrid,
+    VolGridError,
+)
 
 
 def fetch_vol_grids(
-    provider: PostgresProvider[pl.DataFrame], product_id: UUID, start_date: Date, end_date: Date
+    provider: PostgresProvider[pl.DataFrame],
+    product_id: UUID,
+    start_date: Date,
+    end_date: Date,
 ) -> Iterator[VolGrid]:
     for ref_date in get_trading_days(start_date, end_date, TradingCalendar.NASDAQ):
         try:
