@@ -95,24 +95,26 @@ def save_products(
 
 def parse_args() -> Namespace:
     parser = ArgumentParser(description="Refresh LSEG product metadata in PostgreSQL.")
-    parser.add_argument(
-        "--index-components", default="0#.STOXX50E", help="Components of the index"
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--index-components",
+        help="LSEG constituent chain RIC (defaults to 0#.STOXX50E when neither option is given)",
     )
-    parser.add_argument("--rics", nargs="+", default=None, help="Exact LSEG RICs to refresh")
-    return parser.parse_args()
+    selection.add_argument("--rics", nargs="+", help="Exact LSEG RICs to refresh")
+    args = parser.parse_args()
+    if args.index_components is None and args.rics is None:
+        args.index_components = "0#.STOXX50E"
+    return args
 
 
 def main() -> None:
     args = parse_args()
 
-    rics = []
-    if args.index_components is not None:
-        with LsegDataProvider() as provider:
-            rics = provider.get_index_components(index_ric=args.index_components)
-    elif args.rics is not None:
+    if args.rics is not None:
         rics = args.rics
     else:
-        raise ValueError("Either specify an index or a list of rics")
+        with LsegDataProvider() as provider:
+            rics = provider.get_index_components(index_ric=args.index_components)
 
     products = load_products(rics)
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:

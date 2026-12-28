@@ -74,17 +74,25 @@ contract and quote date. A validation or database error rolls back the import.
 ## Refresh the product catalog
 
 With an authenticated LSEG session and the [LSEG option schema](sql/lseg_option_schema.sql)
-applied, refresh Apple and Nvidia in PostgreSQL from the repository root.
+applied, refresh EURO STOXX 50 constituents in PostgreSQL from the repository root.
 
 ```sh
 uv run data/lseg_jobs/set_up/get_products.py
 ```
 
-Set `--rics` to replace the default list, for example
-`uv run data/lseg_jobs/set_up/get_products.py --rics MSFT.O AMZN.O`. The job keeps the full
-RIC in `underlying_ric` and uses its root as the product name, such as `AAPL`
-for `AAPL.O`. It refreshes the venue, asset category, and currency reported
-by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
+Use `--index-components` for an explicit constituent chain or `--rics` to
+refresh exact quote RICs. Choose one option per run.
+
+```sh
+uv run data/lseg_jobs/set_up/get_products.py --index-components '0#.SPX'
+uv run data/lseg_jobs/set_up/get_products.py --index-components '0#.STOXX50E'
+uv run data/lseg_jobs/set_up/get_products.py --rics .SPX .STOXX50E
+```
+
+The last command catalogs the two indices themselves. The job keeps the full
+RIC in `underlying_ric` and derives the product name from it, such as `AAPL`
+for `AAPL.O` or `.SPX` for the index. It refreshes the venue, asset category, and
+currency reported by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
 retain stored metadata when a field is missing from a fresh response.
 
 ## Refresh the maturity catalog
