@@ -194,3 +194,31 @@ historical instrument source such as LSEG Tick History.
 The catalog includes calls and puts with positive strikes. The job reports
 zero strikes and entries without a call or put side, including complex FLEX
 combinations.
+
+## Import the Dolt volatilities dataset
+
+Run the transfer with the Dolt CLI on your PATH and set `POSTGRES_DATABASE`,
+`POSTGRES_USER`, and `POSTGRES_PASSWORD` in the environment or project-root
+`.env`. The job reads the committed HEAD of the local `volatilities/`
+repository and applies the [PostgreSQL schema](dolt_volatilities_schema.sql).
+The PostgreSQL role needs permission to create the schema and its objects.
+
+```sh
+uv run data/jobs/dolt_transfer_volatilities.py
+```
+
+By default, the job transfers the full history in seven-calendar-day chunks.
+Set `--start-date` and `--end-date` for an inclusive range, `--chunk-days` to
+adjust memory use, or `--dolt-dir` to point to a different local clone.
+
+```sh
+uv run data/jobs/dolt_transfer_volatilities.py \
+  --start-date 2026-12-01 --end-date 2026-12-07 --chunk-days 1
+```
+
+Dolt exports one temporary Parquet file at a time. Polars reads the file and
+the job uses PostgreSQL COPY followed by an upsert into
+`dolt_volatilities.forwardprice` and `dolt_volatilities.volatility`. Each
+chunk commits independently. Rerunning the same range updates changed rows
+by their source keys, and existing rows missing from the source are retained.
+The `dolt_volatilities.smile` view derives its rows from the imported tables.

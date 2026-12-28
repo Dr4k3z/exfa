@@ -9,6 +9,7 @@ class Schema(StrEnum):
     LSEG = "lseg"
     BLOOMBERG = "bloomberg"
     OPTIONS_DX = "optionsdx"
+    DOLT_VOLATILITIES = "dolt"
 
 
 class TradingCalendar(StrEnum):
