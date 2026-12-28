@@ -18,6 +18,7 @@ lazy import polars as pl
 lazy import pyarrow as pa
 
 from exfa.config import PostgresTable, tables_registry
+from exfa.config.enums import Schema
 from exfa.data_model import (
     DataModel,
     EquityFundamental,
@@ -31,6 +32,12 @@ from exfa.data_model import (
 from exfa.utils import log_method, logger
 
 from .adapters import Adapter, PandasAdapter
+
+OPTION_REFERENCE_TABLES = {
+    Schema.LSEG: tables_registry.OptionReferenceData_Table,
+    Schema.OPTIONS_DX: tables_registry.OptionsDXReferenceData_Table,
+    Schema.DOLT: tables_registry.DoltReferenceData_View,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,11 +67,6 @@ class InsertResult(NamedTuple):
 
 class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
     type Query = LiteralString | sql.SQL | sql.Composed
-
-    INSTRUMENT_NAME_SQL: LiteralString = """
-        p.name || ' ' || to_char(m.maturity_date, 'YYYY-MM-DD') || ' ' ||
-        trim_scale(i.strike)::text || ' ' || i.option_type
-    """
 
     @overload
     def __init__(
@@ -233,7 +235,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return sql.SQL(", ").join(map(sql.Identifier, selected))
 
     @staticmethod
-    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
+    def normalize_filter[V](
+        values: V | Sequence[V] | None, scalar_type: type[V]
+    ) -> list[V] | None:
         if values is None:
             return None
         if isinstance(values, scalar_type):
@@ -262,14 +266,20 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
+        keys = (
+            (conflict_columns,)
+            if isinstance(conflict_columns, str)
+            else tuple(conflict_columns)
+        )
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
+            {immutable_columns}
+            if isinstance(immutable_columns, str)
+            else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -318,7 +328,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
+                    query += sql.SQL(" DO UPDATE SET {}").format(
+                        sql.SQL(", ").join(assignments)
+                    )
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -359,7 +371,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
+            query = query.format(
+                *(sql.Identifier(table.schema, table.base) for table in tables)
+            )
 
         connection = self.connection
 
@@ -380,6 +394,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         arrow_types: dict[str, pa.DataType] = {
             "text": pa.string(),
             "varchar": pa.string(),
+            "bpchar": pa.string(),
             "uuid": pa.string(),
             "date": pa.date32(),
             "int2": pa.int16(),
@@ -454,7 +469,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             self.build_projection(EquityTRBC, columns),
             tables_registry.EquityTRBC_Table.identifier,
         )
-        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
+        return self.read_query(
+            query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)}
+        )
 
     @log_method
     def get_value_fundamentals(
@@ -562,6 +579,23 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return self._find_catalog_ids(query, params)
 
     @log_method
+    def find_product_symbols(self, symbols: str | Sequence[str], schema: Schema) -> list[UUID]:
+        """
+        Find catalog product IDs by their exact source symbols.
+        """
+
+        query = sql.SQL("""
+            SELECT DISTINCT product_id
+            FROM {}
+            WHERE source = %(source)s AND symbol = ANY(%(symbols)s::text[])
+            ORDER BY product_id
+        """).format(tables_registry.ProductSymbols_Table.identifier)
+        names = self.normalize_filter(symbols, str)
+        return self._find_catalog_ids(
+            query, {"source": schema, "symbols": [name.strip() for name in names or ()]}
+        )
+
+    @log_method
     def get_products(
         self,
         product_ids: UUID | Sequence[UUID] | None = None,
@@ -605,7 +639,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
+            raise ValueError(
+                "Minimum maturity date must be on or before maximum maturity date"
+            )
 
         query = sql.SQL("""
             SELECT maturity_id
@@ -654,38 +690,74 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         instrument_names: str | Sequence[str] | None = None,
     ) -> list[UUID]:
         """
-        Find instrument IDs by exact canonical contract name.
+        Find catalog instrument IDs by exact canonical contract name.
         """
 
+        names = self.normalize_filter(instrument_names, str)
         query = sql.SQL("""
             SELECT instrument_id
-            FROM (
-                SELECT
-                    i.instrument_id,
-                    {instrument_name} AS instrument_name
-                FROM {instruments} AS i
-                JOIN {maturities} AS m ON i.maturity_id = m.maturity_id
-                JOIN {products} AS p ON m.product_id = p.product_id
-            ) AS named
+            FROM {}
             WHERE (
                 %(names)s::text[] IS NULL
                 OR instrument_name = ANY(%(names)s::text[])
             )
             ORDER BY instrument_name, instrument_id
-        """).format(
-            instrument_name=sql.SQL(self.INSTRUMENT_NAME_SQL),
-            instruments=tables_registry.Instruments_Table.identifier,
-            maturities=tables_registry.Maturities_Table.identifier,
-            products=tables_registry.Products_Table.identifier,
-        )
+        """).format(tables_registry.Instruments_Table.identifier)
 
-        names = PostgresProvider.normalize_filter(instrument_names, str)
-
-        params = {
-            "names": [name.strip() for name in names] if names is not None else None,
-        }
-
+        params = {"names": [name.strip() for name in names] if names is not None else None}
         return self._find_catalog_ids(query, params)
+
+    @staticmethod
+    def resolve_option_reference_table(schema: Schema) -> PostgresTable:
+        if schema not in OPTION_REFERENCE_TABLES:
+            raise NotImplementedError(f"Option data is unavailable for schema {schema}")
+        return OPTION_REFERENCE_TABLES[schema]
+
+    def register_instruments(self, instruments: Sequence[Instrument]) -> dict[UUID, UUID]:
+        """
+        Insert standard contracts and resolve candidate IDs to their stored catalog IDs.
+        """
+
+        candidates = sorted(
+            {
+                (item.maturity_id, item.strike, item.option_type): item for item in instruments
+            }.values(),
+            key=lambda item: (item.maturity_id, item.strike, item.option_type),
+        )
+        if not candidates:
+            return {}
+
+        table = tables_registry.Instruments_Table.identifier
+        write_query = sql.SQL("""
+            INSERT INTO {} AS existing
+                (instrument_id, maturity_id, instrument_name, strike, option_type, exercise_type, currency)
+            VALUES
+                (%(instrument_id)s, %(maturity_id)s, %(instrument_name)s, %(strike)s,
+                 %(option_type)s, %(exercise_type)s, %(currency)s)
+            ON CONFLICT (maturity_id, strike, option_type) DO UPDATE SET
+                exercise_type = COALESCE(existing.exercise_type, EXCLUDED.exercise_type),
+                currency = COALESCE(existing.currency, EXCLUDED.currency)
+            WHERE (existing.exercise_type IS NULL AND EXCLUDED.exercise_type IS NOT NULL)
+               OR (existing.currency IS NULL AND EXCLUDED.currency IS NOT NULL)
+        """).format(table)
+        lookup_query = sql.SQL("""
+            SELECT candidate.id, i.instrument_id
+            FROM unnest(%s::uuid[], %s::uuid[], %s::numeric[], %s::bpchar[])
+                AS candidate(id, maturity_id, strike, option_type)
+            JOIN {} AS i USING (maturity_id, strike, option_type)
+        """).format(table)
+        with self.connection.transaction(), self.connection.cursor() as cursor:
+            cursor.executemany(write_query, [item.to_db_row() for item in candidates])
+            cursor.execute(
+                lookup_query,
+                (
+                    [item.instrument_id for item in instruments],
+                    [item.maturity_id for item in instruments],
+                    [item.strike for item in instruments],
+                    [item.option_type for item in instruments],
+                ),
+            )
+            return {candidate_id: stored_id for candidate_id, stored_id in cursor.fetchall()}
 
     @log_method
     def get_instruments(
@@ -728,7 +800,17 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         instrument_ids: UUID | Sequence[UUID],
         ref_date: Date,
         columns: Sequence[str] | None = None,
+        schema: Schema = Schema.LSEG,
     ) -> T:
+        """
+        Read option observations for the selected instruments, date, and source.
+
+        Instrument IDs come from the shared catalog. Reference fields absent
+        from the selected source are returned as nulls.
+        """
+
+        projection = self.build_projection(RefData, columns)
+        source = self.resolve_option_reference_table(schema)
 
         query = sql.SQL("""
             SELECT {}
@@ -736,10 +818,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             WHERE instrument_id = ANY(%(ids)s::uuid[])
             AND date = %(ref_date)s
             ORDER BY instrument_id
-        """).format(
-            self.build_projection(RefData, columns),
-            tables_registry.OptionReferenceData_Table.identifier,
-        )
+        """).format(projection, source.identifier)
 
         params = {
             "ids": self.normalize_filter(instrument_ids, UUID),
@@ -749,7 +828,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return self.read_query(query, params)
 
     @log_method
-    def get_vols_grid(self, product_ids: UUID | Sequence[UUID], ref_date: Date) -> T:
+    def get_vols_grid(
+        self, product_ids: UUID | Sequence[UUID], ref_date: Date, schema: Schema = Schema.LSEG
+    ) -> T:
         query = sql.SQL("""
             SELECT
                 i.instrument_id,
@@ -776,7 +857,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 i.strike,
                 i.option_type
         """).format(
-            tables_registry.OptionReferenceData_Table.identifier,
+            self.resolve_option_reference_table(schema).identifier,
             tables_registry.Instruments_Table.identifier,
             tables_registry.Maturities_Table.identifier,
             tables_registry.Products_Table.identifier,
@@ -791,7 +872,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
     @log_method
     def get_fitted_volsurface(
-        self, product_ids: UUID | Sequence[UUID], start_date: Date, end_date: Date, model_id: str
+        self,
+        product_ids: UUID | Sequence[UUID],
+        start_date: Date,
+        end_date: Date,
+        model_id: str,
     ) -> T:
         query = sql.SQL("""
             SELECT
@@ -815,5 +900,8 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         frame = self.read_query(query, params)
         return self._adapter.pivot(
-            frame, index=("date", "product_id"), columns="parameter_name", values="parameter_value"
+            frame,
+            index=("date", "product_id"),
+            columns="parameter_name",
+            values="parameter_value",
         )

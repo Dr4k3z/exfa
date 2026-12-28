@@ -3,6 +3,7 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
 
+from psycopg import sql
 lazy import polars as pl
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
@@ -63,29 +64,33 @@ def save_products(
     postgres: PostgresProvider[pl.DataFrame], products: Sequence[Product]
 ) -> int:
     """
-    Upsert products by exact RIC and retain their existing IDs and non-null metadata.
+    Match existing RICs or claim an unlinked catalog name while retaining its ID.
     """
 
-    table = tables_registry.Products_Table
-    rows = pl.DataFrame(
-        [product.model_dump(mode="json") for product in products],
-        schema={name: pl.String for name in Product.model_fields},
-    )
-    with postgres.connection.transaction():
-        result = postgres.insert_dataframe_into_table(
-            table,
-            rows,
-            drop_unknown_columns=False,
-            conflict_columns="underlying_ric",
-            preserve_null_columns=("market_venue", "asset_type", "underlying_currency"),
-            immutable_columns="product_id",
+    if not products:
+        return 0
+
+    table = tables_registry.Products_Table.identifier
+    query = sql.SQL("""
+        INSERT INTO {table} AS existing
+            (product_id, name, underlying_ric, asset_type, underlying_currency, market_venue)
+        VALUES (
+            %(product_id)s,
+            COALESCE((SELECT name FROM {table} WHERE underlying_ric = %(underlying_ric)s), %(name)s),
+            %(underlying_ric)s, %(asset_type)s, %(underlying_currency)s, %(market_venue)s
         )
-        if result.rejected_rows:
-            raise ValueError(
-                f"{table.qualified_name}: {len(result.rejected_rows):,} rejected rows "
-                f"(first five: {result.rejected_rows[:5]})"
-            )
-    return result.inserted
+        ON CONFLICT (name) DO UPDATE SET
+            underlying_ric = COALESCE(EXCLUDED.underlying_ric, existing.underlying_ric),
+            asset_type = COALESCE(EXCLUDED.asset_type, existing.asset_type),
+            underlying_currency = COALESCE(EXCLUDED.underlying_currency, existing.underlying_currency),
+            market_venue = COALESCE(EXCLUDED.market_venue, existing.market_venue)
+        WHERE existing.underlying_ric IS NULL OR existing.underlying_ric = EXCLUDED.underlying_ric
+    """).format(table=table)
+    with postgres.connection.transaction(), postgres.connection.cursor() as cursor:
+        cursor.executemany(query, [product.to_db_row() for product in products])
+        if cursor.rowcount != len(products):
+            raise ValueError("Some product names are already linked to a different LSEG RIC")
+        return cursor.rowcount
 
 
 def parse_args() -> Namespace:

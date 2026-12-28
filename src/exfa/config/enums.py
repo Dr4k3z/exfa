@@ -6,10 +6,11 @@ class Database(StrEnum):
 
 
 class Schema(StrEnum):
+    CATALOG = "catalog"
     LSEG = "lseg"
     BLOOMBERG = "bloomberg"
     OPTIONS_DX = "optionsdx"
-    DOLT_VOLATILITIES = "dolt"
+    DOLT = "dolt"
 
 
 class TradingCalendar(StrEnum):

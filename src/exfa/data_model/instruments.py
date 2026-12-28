@@ -26,7 +26,7 @@ class Instrument(DataModel):
     maturity: Maturity
     strike: Strike
     option_type: OptionType
-    exercise_type: ExerciseType
+    exercise_type: ExerciseType | None
     currency: MetadataLabel | None = None
     lseg_ric: (
         Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^\S+$")] | None
