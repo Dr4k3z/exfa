@@ -29,6 +29,16 @@ Use `--catalog-only` to register contracts from raw Dolt rows already in
 PostgreSQL, for example after adding a source symbol mapping. Use the regular
 transfer command after a pull to import the updated observations.
 
+## Check catalog symbol coverage
+
+Run the read-only coverage test against the configured PostgreSQL database.
+It counts distinct symbols across both raw Dolt tables and lists those
+without a Dolt mapping in `catalog.product_symbols`.
+
+```sh
+uv run pytest test/db_covarage_tests/test_unmapped_dolt_symbols.py
+```
+
 ## Possible improvement for recurring updates
 
 A future checkpoint could record the last successfully imported Dolt commit.
