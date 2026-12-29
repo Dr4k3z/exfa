@@ -252,7 +252,7 @@ def save_instruments(
             exercise_type = COALESCE(existing.exercise_type, EXCLUDED.exercise_type),
             currency = COALESCE(existing.currency, EXCLUDED.currency),
             lseg_ric = CASE
-                WHEN (existing.lseg_ric IS NULL
+                WHEN (NULLIF(BTRIM(existing.lseg_ric), '') IS NULL
                     OR existing.lseg_ric = split_part(EXCLUDED.lseg_ric, '^', 1)
                 )
                     AND (existing.exercise_type IS NULL OR existing.exercise_type = EXCLUDED.exercise_type)
@@ -279,11 +279,8 @@ def parse_args() -> Namespace:
         metavar="YYYY-MM-DD",
         help="Exact maturity date in PostgreSQL",
     )
-    # expiry_filter.add_argument(
-    #     "--year", type=int, help="Standard US monthly expiries in this year"
-    # )
     expiry_filter.add_argument(
-        "--year", type=int, default=2027, help="Standard US monthly expiries in this year"
+        "--year", type=int, help="Standard US monthly expiries in this year (default: 2027)"
     )
     parser.add_argument(
         "--opra-root", help="OPRA root for expired standard US equity or ETF options"
@@ -301,6 +298,8 @@ def parse_args() -> Namespace:
         help="Limit to this many distinct strikes per maturity, lowest first",
     )
     args = parser.parse_args()
+    if args.year is None and args.maturity_date is None:
+        args.year = 2027
     if args.max_strikes is not None and args.max_strikes < 1:
         parser.error("--max-strikes must be positive.")
     if args.year is not None and not 1 <= args.year <= 9999:
@@ -309,8 +308,8 @@ def parse_args() -> Namespace:
         parser.error("--opra-root and --strike-range must be supplied together.")
     args.archive_strikes = []
     if args.opra_root is not None:
-        if not args.product or (args.year is None and args.maturity_date is None):
-            parser.error("--opra-root requires --product and either --year or --maturity-date.")
+        if not args.product:
+            parser.error("--opra-root requires --product.")
         if not args.opra_root.isascii() or not args.opra_root.isalnum():
             parser.error("--opra-root must contain only ASCII letters and digits.")
         args.opra_root = args.opra_root.upper()
@@ -329,15 +328,20 @@ def parse_args() -> Namespace:
     return args
 
 
-def find_maturities_with_no_instruments(
+def find_maturities_without_lseg_instruments(
     provider: PostgresProvider[pl.DataFrame],
     product_ids: Sequence[UUID] | None = None,
     min_maturity_date: Date | None = None,
     max_maturity_date: Date | None = None,
 ) -> list[UUID]:
-    query = """
-        SELECT m.maturity_id::TEXT AS maturity_id
-        FROM lseg.maturities AS m
+    """
+    Find catalog expiries with no usable LSEG instrument RICs.
+    """
+
+    df = provider.read_query(
+        """
+        SELECT m.maturity_id
+        FROM {} AS m
         WHERE (
             %(product_ids)s::UUID[] IS NULL
             OR m.product_id = ANY(%(product_ids)s::UUID[])
@@ -352,19 +356,18 @@ def find_maturities_with_no_instruments(
         )
         AND NOT EXISTS (
             SELECT 1
-            FROM lseg.instruments AS i
+            FROM {} AS i
             WHERE i.maturity_id = m.maturity_id
+              AND NULLIF(BTRIM(i.lseg_ric), '') IS NOT NULL
         )
         ORDER BY m.product_id, m.maturity_date
-    """
-
-    df = provider.read_query(
-        query,
+        """,
         {
             "product_ids": (list(product_ids) if product_ids is not None else None),
             "min_maturity_date": min_maturity_date,
             "max_maturity_date": max_maturity_date,
         },
+        tables=(tables_registry.Maturities_Table, tables_registry.Instruments_Table),
     )
 
     return [UUID(value) for value in df["maturity_id"].to_list()]
@@ -385,10 +388,7 @@ def main() -> None:
             first_expiry = Date(args.year, 1, 1)
             last_expiry = Date(args.year, 12, 31)
 
-        if first_expiry is None:
-            first_expiry = Date(2027, 1, 1)
-
-        maturity_ids = find_maturities_with_no_instruments(
+        maturity_ids = find_maturities_without_lseg_instruments(
             postgres,
             product_ids=product_ids,
             min_maturity_date=first_expiry,
@@ -407,7 +407,7 @@ def main() -> None:
             ]
             maturity_rows = maturity_rows.filter(pl.col("maturity_date").is_in(monthly_expiries))
         if maturity_rows.is_empty():
-            logger.info("No matching monthly maturities need instruments")
+            logger.info("No matching maturities need LSEG instruments")
             return
 
         products = {
@@ -425,6 +425,8 @@ def main() -> None:
             )
             for row in maturity_rows.iter_rows(named=True)
         ]
+
+        logger.info(f"Found {len(maturities):,} maturities without LSEG instruments")
 
         saved = 0
         for instruments in iter_instrument_batches(

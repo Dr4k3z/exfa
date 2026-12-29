@@ -117,7 +117,10 @@ def parse_args() -> Namespace:
     parser.add_argument(
         "--year", type=int, default=2027, help="Year of the monthly expiries, e.g. 2027"
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 1 <= args.year <= 9999:
+        parser.error("--year must be between 1 and 9999.")
+    return args
 
 
 def str_column(frame: pl.DataFrame, name: str) -> list[str]:
@@ -127,18 +130,24 @@ def str_column(frame: pl.DataFrame, name: str) -> list[str]:
     return cast(list[str], column.drop_nulls().to_list())
 
 
-def get_usd_product_names(provider: PostgresProvider[pl.DataFrame]) -> list[str]:
-    query = """
-        SELECT name, count(*) 
-        FROM lseg.maturities 
-        RIGHT JOIN lseg.products
-        ON maturities.product_id = products.product_id 
-        GROUP BY name
-        HAVING count(*) < 2
-        ORDER BY count(*);
+def find_products_needing_maturities(provider: PostgresProvider[pl.DataFrame]) -> list[str]:
+    """
+    Find LSEG-linked USD products with fewer than two catalog maturities.
     """
 
-    frame = provider.read_query(query)
+    frame = provider.read_query(
+        """
+        SELECT p.name
+        FROM {} AS p
+        LEFT JOIN {} AS m ON m.product_id = p.product_id
+        WHERE p.underlying_currency = 'US Dollar'
+          AND p.underlying_ric IS NOT NULL
+        GROUP BY p.product_id, p.name
+        HAVING COUNT(m.maturity_id) < 2
+        ORDER BY COUNT(m.maturity_id), p.name
+        """,
+        tables=(tables_registry.Products_Table, tables_registry.Maturities_Table),
+    )
     return str_column(frame, "name")
 
 
@@ -147,11 +156,16 @@ def main() -> None:
 
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
         product_names = (
-            args.products if args.products is not None else get_usd_product_names(postgres)
+            args.products
+            if args.products is not None
+            else find_products_needing_maturities(postgres)
         )
         product_ids = postgres.find_products(product_names)
         if product_ids == []:
-            logger.warning(f"No stored product named {args.products!r}")
+            if args.products is None:
+                logger.info("No eligible USD catalog products need initial maturities")
+            else:
+                logger.warning(f"No stored product named {args.products!r}")
             return
 
         products = [
