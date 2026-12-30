@@ -23,7 +23,7 @@ from exfa.provider.lseg.lseg_provider import (
     parse_option_type,
 )
 from exfa.utils import logger
-from exfa.utils.dates import compute_us_monthly_expiry
+from exfa.utils.dates import compute_us_monthly_expiry, compute_year_bounds
 
 ARCHIVE_FIELDS = ("TRDPRC_1", "THEO_VALUE", "IMP_VOLT")
 ARCHIVE_UNIVERSE_NOT_FOUND = "TS.Interday.UserRequestError.70005"
@@ -385,8 +385,7 @@ def main() -> None:
         first_expiry = last_expiry = args.maturity_date
 
         if args.year is not None:
-            first_expiry = Date(args.year, 1, 1)
-            last_expiry = Date(args.year, 12, 31)
+            first_expiry, last_expiry = compute_year_bounds(args.year)
 
         maturity_ids = find_maturities_without_lseg_instruments(
             postgres,

@@ -107,7 +107,8 @@ uv run data/lseg_jobs/set_up/get_maturities.py --product AAPL --year 2027
 The job generates 12 standard US monthly expiry dates per year, accounting
 for Good Friday and Juneteenth. It verifies upcoming dates against LSEG Search
 and stores expired dates as calendar candidates. Use `--product` to select an
-exact stored product name. The default selection is USD products. Reruns
+exact stored product name. By default, the job selects LSEG-linked USD
+products with fewer than two catalog maturities in the requested year. Reruns
 preserve the existing maturity UUIDs.
 
 ## Refresh the instrument catalog
@@ -118,11 +119,14 @@ instrument job after populating `catalog.maturities`.
 ```sh
 uv run data/lseg_jobs/set_up/get_instruments.py
 uv run data/lseg_jobs/set_up/get_instruments.py --max-strikes 100
+uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --year 2027
 uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --maturity-date 2026-12-18
 ```
 
-Use `--product` with an exact stored product name and `--maturity-date` with
-an exact expiry in `YYYY-MM-DD` format. Either filter can be used on its own.
+Use `--product` with an exact stored product name. Use `--year` to select
+standard US monthly expiries in that year, or `--maturity-date` to select an
+exact expiry in `YYYY-MM-DD` format. The job defaults to 2027 when neither
+expiry filter is supplied.
 
 By default the job loads all positive strike levels with a call or put quote
 for each selected maturity. When set, `--max-strikes`

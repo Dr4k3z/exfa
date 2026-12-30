@@ -30,6 +30,7 @@ from exfa.data_model import (
     RefData,
 )
 from exfa.utils import log_method, logger
+from exfa.utils.dates import compute_year_bounds
 
 from .adapters import Adapter, PandasAdapter
 
@@ -790,9 +791,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         self,
         maturity_ids: UUID | Sequence[UUID] | None = None,
         columns: Sequence[str] | None = None,
+        *,
+        year: int | None = None,
     ) -> T:
         """
-        Read maturities, optionally restricted to the given maturity IDs.
+        Read maturities by ID and calendar year.
         """
 
         query = sql.SQL("""
@@ -800,15 +803,23 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 {}
             FROM {}
             WHERE (%(ids)s::uuid[] IS NULL OR maturity_id = ANY(%(ids)s::uuid[]))
+              AND (
+                  %(first)s::date IS NULL
+                  OR maturity_date BETWEEN %(first)s AND %(last)s
+              )
             ORDER BY product_id, maturity_date
         """).format(
             self.build_projection(Maturity, columns),
             tables_registry.Maturities_Table.identifier,
         )
 
-        return self.read_query(
-            query, {"ids": PostgresProvider.normalize_filter(maturity_ids, UUID)}
-        )
+        first, last = compute_year_bounds(year) if year is not None else (None, None)
+        params = {
+            "ids": PostgresProvider.normalize_filter(maturity_ids, UUID),
+            "first": first,
+            "last": last,
+        }
+        return self.read_query(query, params)
 
     @log_method
     def find_instruments(
@@ -891,9 +902,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         instrument_ids: UUID | Sequence[UUID] | None = None,
         maturity_ids: UUID | Sequence[UUID] | None = None,
         columns: Sequence[str] | None = None,
+        *,
+        year: int | None = None,
     ) -> T:
         """
-        Read instruments from the catalog.
+        Read instruments by ID, maturity ID, and maturity calendar year.
         """
 
         query = sql.SQL("""
@@ -907,15 +920,27 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 %(maturities)s::uuid[] IS NULL
                 OR maturity_id = ANY(%(maturities)s::uuid[])
             )
+            AND (
+                %(first)s::date IS NULL
+                OR maturity_id IN (
+                    SELECT maturity_id
+                    FROM {}
+                    WHERE maturity_date BETWEEN %(first)s AND %(last)s
+                )
+            )
             ORDER BY maturity_id, strike, option_type
         """).format(
             self.build_projection(Instrument, columns),
             tables_registry.Instruments_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
         )
 
+        first, last = compute_year_bounds(year) if year is not None else (None, None)
         params = {
             "ids": PostgresProvider.normalize_filter(instrument_ids, UUID),
             "maturities": PostgresProvider.normalize_filter(maturity_ids, UUID),
+            "first": first,
+            "last": last,
         }
 
         return self.read_query(query, params)

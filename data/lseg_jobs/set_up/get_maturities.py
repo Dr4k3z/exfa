@@ -13,7 +13,7 @@ from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
 from exfa.data_model import Maturity, Product
 from exfa.utils import logger
-from exfa.utils.dates import compute_us_monthly_expiry
+from exfa.utils.dates import compute_us_monthly_expiry, compute_year_bounds
 
 
 def load_maturities(products: Sequence[Product], year: int, today: Date) -> list[Maturity]:
@@ -130,22 +130,30 @@ def str_column(frame: pl.DataFrame, name: str) -> list[str]:
     return cast(list[str], column.drop_nulls().to_list())
 
 
-def find_products_needing_maturities(provider: PostgresProvider[pl.DataFrame]) -> list[str]:
+def find_products_needing_maturities(
+    provider: PostgresProvider[pl.DataFrame], *, year: int | None = None
+) -> list[str]:
     """
-    Find LSEG-linked USD products with fewer than two catalog maturities.
+    Find LSEG-linked USD products with fewer than two maturities in the selected year.
     """
 
+    first, last = compute_year_bounds(year) if year is not None else (None, None)
     frame = provider.read_query(
         """
         SELECT p.name
         FROM {} AS p
         LEFT JOIN {} AS m ON m.product_id = p.product_id
+            AND (
+                %(first)s::date IS NULL
+                OR m.maturity_date BETWEEN %(first)s AND %(last)s
+            )
         WHERE p.underlying_currency = 'US Dollar'
           AND p.underlying_ric IS NOT NULL
         GROUP BY p.product_id, p.name
         HAVING COUNT(m.maturity_id) < 2
         ORDER BY COUNT(m.maturity_id), p.name
         """,
+        {"first": first, "last": last},
         tables=(tables_registry.Products_Table, tables_registry.Maturities_Table),
     )
     return str_column(frame, "name")
@@ -158,12 +166,12 @@ def main() -> None:
         product_names = (
             args.products
             if args.products is not None
-            else find_products_needing_maturities(postgres)
+            else find_products_needing_maturities(postgres, year=args.year)
         )
         product_ids = postgres.find_products(product_names)
         if product_ids == []:
             if args.products is None:
-                logger.info("No eligible USD catalog products need initial maturities")
+                logger.info(f"No eligible USD catalog products need maturities for {args.year}")
             else:
                 logger.warning(f"No stored product named {args.products!r}")
             return
