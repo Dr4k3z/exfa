@@ -22,9 +22,9 @@ def test_report_unmapped_dolt_symbols(capsys: CaptureFixture[str]) -> None:
             """,
             (Schema.DOLT,),
             tables=(
-                tables_registry.DoltVolatility_Table,
-                tables_registry.DoltForwardPrice_Table,
-                tables_registry.ProductSymbols_Table,
+                tables_registry.Dolt_Volatility_Table,
+                tables_registry.Dolt_ForwardPrice_Table,
+                tables_registry.LSEG_ProductSymbols_Table,
             ),
         )
 

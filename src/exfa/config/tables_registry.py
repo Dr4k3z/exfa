@@ -21,49 +21,53 @@ class PostgresTable:
 
 
 Products_Table = PostgresTable(database=Database.EXFA, schema=Schema.CATALOG, base="products")
-ProductSymbols_Table = PostgresTable(
+Maturities_Table = PostgresTable(database=Database.EXFA, schema=Schema.CATALOG, base="maturities")
+Instruments_Table = PostgresTable(database=Database.EXFA, schema=Schema.CATALOG, base="instruments")
+
+LSEG_ProductSymbols_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.CATALOG, base="product_symbols"
 )
-Maturities_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.CATALOG, base="maturities"
-)
-Instruments_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.CATALOG, base="instruments"
-)
-OptionReferenceData_Table = PostgresTable(
+LSEG_OptionReferenceData_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="ref_data"
 )
-
-OptionsDXReferenceData_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="ref_data"
-)
-
-EquityPrices_Table = PostgresTable(
+LSEG_EquityPrices_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_prices"
 )
-EquityTRBC_Table = PostgresTable(
+LSEG_EquityTRBC_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_trbc"
 )
-EquityFundamentals_Table = PostgresTable(
+LSEG_EquityFundamentals_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="equity_fundamentals"
 )
 
-VolFit_Table = PostgresTable(
+LSEG_VolFit_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.LSEG, base="vol_surface_fit"
 )
 
-DoltForwardPrice_Table = PostgresTable(
+OptionsDX_ReferenceData_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="ref_data"
+)
+OptionsDX_VolFit_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.OPTIONS_DX, base="vol_surface_fit"
+)
+
+Dolt_ForwardPrice_Table = PostgresTable(
     database=Database.EXFA, schema=Schema.DOLT, base="forwardprice"
 )
-DoltVolatility_Table = PostgresTable(
-    database=Database.EXFA, schema=Schema.DOLT, base="volatility"
-)
-DoltReferenceData_View = PostgresTable(
-    database=Database.EXFA, schema=Schema.DOLT, base="ref_data"
-)
-DoltForwardPrices_View = PostgresTable(
+Dolt_Volatility_Table = PostgresTable(database=Database.EXFA, schema=Schema.DOLT, base="volatility")
+Dolt_ReferenceData_View = PostgresTable(database=Database.EXFA, schema=Schema.DOLT, base="ref_data")
+Dolt_ForwardPrices_View = PostgresTable(
     database=Database.EXFA, schema=Schema.DOLT, base="forward_prices"
 )
-DoltTransferStage_Table = PostgresTable(
+Dolt_TransferStage_Table = PostgresTable(
     database=Database.EXFA, schema="pg_temp", base="dolt_transfer_stage"
 )
+Dolt_VolFit_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.DOLT, base="vol_surface_fit"
+)
+
+VOL_FIT_TABLES = {
+    Schema.LSEG: LSEG_VolFit_Table,
+    Schema.OPTIONS_DX: OptionsDX_VolFit_Table,
+    Schema.DOLT: Dolt_VolFit_Table,
+}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date as Date
 from typing import Protocol, Self
@@ -13,7 +14,7 @@ lazy import polars as pl
 
 from exfa import PostgresProvider
 from exfa.config import PostgresTable, tables_registry
-from exfa.utils import TTM, logger
+from exfa.utils import TTM
 
 
 class VolGridError(ValueError): ...
@@ -22,16 +23,51 @@ class VolGridError(ValueError): ...
 @dataclass
 class VolGrid:
     date: Date
-    spot_price: np.float64
+    spot_price: np.float64 | None
 
     maturity_dates: NDArray[np.datetime64]
     strikes: NDArray[np.float64]
     implied_vols: NDArray[np.float64]
     option_types: NDArray[np.str_]
+    forward_prices: NDArray[np.float64] | None = None
+
+    def __post_init__(self) -> None:
+        if self.forward_prices is None:
+            if (
+                self.spot_price is None
+                or not np.isfinite(self.spot_price)
+                or self.spot_price <= 0
+            ):
+                raise VolGridError("Spot price must be finite and positive")
+        elif self.spot_price is not None:
+            raise VolGridError("Supply either spot or forward prices")
+        elif (
+            self.forward_prices.shape != self.maturity_dates.shape
+            or not np.all(np.isfinite(self.forward_prices) & (self.forward_prices > 0))
+            or np.any(self.times_to_maturity[1:] <= self.times_to_maturity[:-1])
+        ):
+            raise VolGridError("Expected one positive finite forward per increasing maturity")
+
+    def compute_reference_prices(self, maturities: NDArray[np.float64]) -> NDArray[np.float64]:
+        """
+        Interpolate forwards linearly between observed expiries without extrapolating.
+        """
+
+        if self.forward_prices is None:
+            return np.full_like(maturities, self.spot_price, dtype=np.float64)
+        return np.asarray(
+            np.interp(
+                maturities,
+                self.times_to_maturity,
+                self.forward_prices,
+                left=np.nan,
+                right=np.nan,
+            )
+        )
 
     @property
     def moneyness(self) -> NDArray[np.float64]:
-        return self.spot_price / self.strikes
+        return self.compute_reference_prices(self.times_to_maturity) / self.strikes[:, None]
 
     @property
     def times_to_maturity(self) -> NDArray[np.float64]:
@@ -69,12 +105,20 @@ class VolGrid:
         cls,
         implied_vols: pl.DataFrame,
         date: Date,
-        spot_price: np.float64,
+        spot_price: np.float64 | None = None,
         strike_column: str = "strike",
         maturity_column: str = "maturity_date",
         vol_column: str = "implied_volatility",
         option_type_column: str = "option_type",
+        *,
+        forward_prices: Mapping[Date, float] | None = None,
     ) -> VolGrid:
+        if forward_prices is not None:
+            implied_vols = implied_vols.filter(
+                pl.col(maturity_column).cast(pl.Date).is_in(list(forward_prices))
+            )
+            if implied_vols.is_empty():
+                raise VolGridError("No matching forward prices for observed expiries")
         grid = (
             implied_vols.select(
                 pl.col(strike_column).cast(pl.Float64),
@@ -108,7 +152,9 @@ class VolGrid:
             raise VolGridError("No valid implied volatility observations")
 
         maturities = [
-            column for column in grid.columns if column not in (strike_column, option_type_column)
+            column
+            for column in grid.columns
+            if column not in (strike_column, option_type_column)
         ]
 
         return cls(
@@ -118,11 +164,19 @@ class VolGrid:
             strikes=grid[strike_column].to_numpy(),
             implied_vols=grid.select(maturities).to_numpy(),
             option_types=np.asarray(grid[option_type_column].to_list(), dtype=np.str_),
+            forward_prices=(
+                np.asarray(
+                    [forward_prices[Date.fromisoformat(m)] for m in maturities],
+                    dtype=np.float64,
+                )
+                if forward_prices is not None
+                else None
+            ),
         )
 
 
 def compute_valid_mask(vol_grid: VolGrid) -> NDArray[np.bool_]:
-    moneyness = vol_grid.moneyness[:, None]
+    moneyness = vol_grid.moneyness
     maturities = vol_grid.times_to_maturity[None, :]
     vols = vol_grid.implied_vols
 
@@ -144,11 +198,8 @@ def compute_regression_sample(
     NDArray[np.float64],
     NDArray[np.bool_],
 ]:
-    moneyness, maturities = np.meshgrid(
-        vol_grid.moneyness,
-        vol_grid.times_to_maturity,
-        indexing="ij",
-    )
+    moneyness = vol_grid.moneyness
+    maturities = np.broadcast_to(vol_grid.times_to_maturity, moneyness.shape)
 
     valid = (
         compute_valid_mask(vol_grid)
@@ -189,6 +240,11 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
             return fullname[:idx] + "_" + fullname[idx:]
         else:
             return fullname
+
+    @property
+    def fitted_model_id(self) -> str:
+        suffix = "_forward" if self.vol_grid.forward_prices is not None else ""
+        return self.model_id() + suffix
 
     @property
     def product_name(self) -> str:
@@ -248,13 +304,13 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
     def insert_fit_result_into_postgres(
         self,
         provider: PostgresProvider[pl.DataFrame],
-        table: PostgresTable = tables_registry.VolFit_Table,
+        table: PostgresTable = tables_registry.LSEG_VolFit_Table,
     ) -> None:
 
         product_id = provider.find_products(self.product_name)[0]
         df = pl.DataFrame(
             data=(
-                (self.vol_grid.date, str(product_id), self.model_id(), name, value)
+                (self.vol_grid.date, str(product_id), self.fitted_model_id, name, value)
                 for name, value in self.parameters._asdict().items()
             ),
             schema={
@@ -266,8 +322,9 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
             },
             orient="row",
         )
-        result = provider.insert_dataframe_into_table(table, df)
-        if result.rejected_rows:
-            logger.warning(f"{len(result.rejected_rows)} have been rejected")
-            for row in result.rejected_rows:
-                logger.warning(f"Reason: {row.reason}")
+        provider.insert_dataframe_into_table(
+            table,
+            df,
+            conflict_columns=("date", "product_id", "model_id", "parameter_name"),
+            atomic=True,
+        )

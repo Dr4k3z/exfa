@@ -98,5 +98,5 @@ if __name__ == "__main__":
 
         df = equity_price_to_dataframe(equity_prices)
         postgres_provider.insert_dataframe_into_table(
-            tables_registry.EquityPrices_Table, df, conflict_columns=("date", "product_id")
+            tables_registry.LSEG_EquityPrices_Table, df, conflict_columns=("date", "product_id")
         )

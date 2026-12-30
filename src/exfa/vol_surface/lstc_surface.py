@@ -84,7 +84,7 @@ class LSCTVolSurface(VolSurface[LSCTParameters]):
         a, b, d, c = self.parameters
         strikes = np.asarray(strikes, dtype=np.float64)
         maturities = np.asarray(times_to_maturity, dtype=np.float64)
-        moneyness = self.vol_grid.spot_price / strikes
+        moneyness = self.vol_grid.compute_reference_prices(maturities) / strikes
         moneyness = (moneyness - self._x_mean[0]) / self._x_scale[0]
         maturities = (maturities - self._x_mean[1]) / self._x_scale[1]
         return np.asarray(a + b * moneyness + d * (moneyness**2 - 1.0) + c * maturities)

@@ -106,7 +106,7 @@ if __name__ == "__main__":
 
         df = equity_trbc_to_dataframe(equity_trbc)
         result = postgres_provider.insert_dataframe_into_table(
-            tables_registry.EquityTRBC_Table, df, conflict_columns=("product_id",)
+            tables_registry.LSEG_EquityTRBC_Table, df, conflict_columns=("product_id",)
         )
 
     if result.rejected_rows:

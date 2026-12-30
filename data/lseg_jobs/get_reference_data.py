@@ -81,7 +81,7 @@ def load_instrument_ids(product_name: str, maturity_date: Date) -> dict[str, UUI
 
 
 def write_ref_data_to_postgres(df: pl.DataFrame) -> int:
-    table = tables_registry.OptionReferenceData_Table
+    table = tables_registry.LSEG_OptionReferenceData_Table
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         result = provider.insert_dataframe_into_table(
             table,
