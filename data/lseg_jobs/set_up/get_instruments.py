@@ -279,6 +279,9 @@ def parse_args() -> Namespace:
         metavar="YYYY-MM-DD",
         help="Exact maturity date in PostgreSQL",
     )
+    # expiry_filter.add_argument(
+    #     "--year", type=int, help="Standard US monthly expiries in this year"
+    # )
     expiry_filter.add_argument(
         "--year", type=int, help="Standard US monthly expiries in this year (default: 2027)"
     )
