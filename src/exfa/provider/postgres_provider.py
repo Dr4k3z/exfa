@@ -19,6 +19,14 @@ lazy import pyarrow as pa
 
 from exfa.config import PostgresTable, tables_registry
 from exfa.config.enums import Schema
+from exfa.config.vol_surface import (
+    MAX_DAYS,
+    MAX_MONEYNESS,
+    MAX_VOL,
+    MIN_DAYS,
+    MIN_MONEYNESS,
+    MIN_VOL,
+)
 from exfa.data_model import (
     DataModel,
     EquityFundamental,
@@ -32,6 +40,8 @@ from exfa.data_model import (
 from exfa.utils import log_method, logger
 
 from .adapters import Adapter, PandasAdapter
+
+type VolSurfaceSample = tuple[UUID, Date, list[float], list[int], list[float]]
 
 OPTION_REFERENCE_TABLES = {
     Schema.LSEG: tables_registry.LSEG_OptionReferenceData_Table,
@@ -810,6 +820,112 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         }
 
         return self.read_query(query, params)
+
+    @log_method
+    def request_vol_surface_samples(
+        self,
+        product_ids: UUID | Sequence[UUID],
+        dates: Sequence[Date],
+        schema: Schema = Schema.LSEG,
+        *,
+        use_forwards: bool = False,
+    ) -> list[VolSurfaceSample]:
+        """
+        Return aligned arrays per product and session for the surface regressions.
+        Catalog keys make each strike, side and expiry unique within a session.
+        """
+
+        # Dolt's view hides the symbol behind an instrument join. Bind both
+        # leading index keys before looking up catalog instruments instead.
+        if schema == Schema.DOLT:
+            source = sql.SQL("""
+                FROM {symbols} s
+                CROSS JOIN unnest(%(dates)s::date[]) AS sessions(day)
+                CROSS JOIN LATERAL (
+                    SELECT v.date, v.act_symbol, v.expiration, v.strike, v.call_put,
+                           100.0 * v.mid::float8 AS implied_volatility
+                    FROM {vols} v
+                    WHERE v.date = sessions.day AND v.act_symbol = s.symbol
+                      AND v.expiration BETWEEN sessions.day + %(min_days)s AND sessions.day + %(max_days)s
+                    OFFSET 0
+                ) r
+                JOIN {maturities} m ON m.product_id = s.product_id
+                    AND m.maturity_date = r.expiration
+                JOIN {instruments} i ON i.maturity_id = m.maturity_id
+                    AND i.strike = r.strike
+                    AND r.call_put = CASE i.option_type WHEN 'C' THEN 'Call' WHEN 'P' THEN 'Put' END
+                    AND s.source = 'dolt'
+            """).format(
+                symbols=tables_registry.LSEG_ProductSymbols_Table.identifier,
+                vols=tables_registry.Dolt_Volatility_Table.identifier,
+                maturities=tables_registry.Maturities_Table.identifier,
+                instruments=tables_registry.Instruments_Table.identifier,
+            )
+        else:
+            source = sql.SQL("""
+                FROM {quotes} r
+                JOIN {instruments} i ON i.instrument_id = r.instrument_id
+                JOIN {maturities} m ON m.maturity_id = i.maturity_id
+            """).format(
+                quotes=self.resolve_option_reference_table(schema).identifier,
+                instruments=tables_registry.Instruments_Table.identifier,
+                maturities=tables_registry.Maturities_Table.identifier,
+            )
+
+        if use_forwards:
+            if schema != Schema.DOLT:
+                raise ValueError("Forward prices are only available for Dolt")
+            prices = sql.SQL("JOIN {} p USING (date, act_symbol, expiration)").format(
+                tables_registry.Dolt_ForwardPrice_Table.identifier
+            )
+            price = sql.SQL("p.price::float8")
+        else:
+            prices = sql.SQL(
+                "JOIN {} p ON p.product_id = m.product_id AND p.date = r.date"
+            ).format(tables_registry.LSEG_EquityPrices_Table.identifier)
+            price = sql.SQL("p.close")
+
+        # Keep the grid's row-major order for reproducible standardization and rank tests.
+        query = sql.SQL("""
+            SELECT product_id, date, array_agg(moneyness) AS moneyness,
+                   array_agg(days) AS days, array_agg(vol) AS vol
+            FROM (
+                SELECT m.product_id, r.date, {price} / i.strike::float8 AS moneyness,
+                       m.maturity_date - r.date AS days,
+                       r.implied_volatility / 100.0::float8 AS vol
+                {source}
+                {prices}
+                WHERE m.product_id = ANY(%(ids)s::uuid[])
+                  AND r.date = ANY(%(dates)s::date[])
+                  AND m.maturity_date BETWEEN %(start)s::date + %(min_days)s AND %(end)s::date + %(max_days)s
+                  AND m.maturity_date BETWEEN r.date + %(min_days)s AND r.date + %(max_days)s
+                  AND r.implied_volatility / 100.0::float8 BETWEEN %(min_vol)s AND %(max_vol)s
+                  AND {price} / i.strike::float8 BETWEEN %(min_ratio)s AND %(max_ratio)s
+                ORDER BY m.product_id, r.date, i.strike, i.option_type, m.maturity_date
+            ) samples
+            GROUP BY product_id, date
+        """).format(
+            price=price,
+            prices=prices,
+            source=source,
+        )
+        if not dates:
+            return []
+        params = {
+            "ids": self.normalize_filter(product_ids, UUID),
+            "dates": sorted(set(dates)),
+            "start": min(dates),
+            "end": max(dates),
+            "min_days": MIN_DAYS,
+            "max_days": MAX_DAYS,
+            "min_vol": MIN_VOL,
+            "max_vol": MAX_VOL,
+            "min_ratio": MIN_MONEYNESS,
+            "max_ratio": MAX_MONEYNESS,
+        }
+        with self.connection.transaction(), self.connection.cursor(binary=True) as cursor:
+            cursor.execute(query, params, prepare=False)
+            return cast(list[VolSurfaceSample], cursor.fetchall())
 
     @log_method
     def get_vols_grid(

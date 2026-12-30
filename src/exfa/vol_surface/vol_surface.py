@@ -14,6 +14,14 @@ lazy import polars as pl
 
 from exfa import PostgresProvider
 from exfa.config import PostgresTable, tables_registry
+from exfa.config.vol_surface import (
+    MAX_DAYS,
+    MAX_MONEYNESS,
+    MAX_VOL,
+    MIN_DAYS,
+    MIN_MONEYNESS,
+    MIN_VOL,
+)
 from exfa.utils import TTM
 
 
@@ -67,7 +75,10 @@ class VolGrid:
 
     @property
     def moneyness(self) -> NDArray[np.float64]:
-        return self.compute_reference_prices(self.times_to_maturity) / self.strikes[:, None]
+        if self.forward_prices is not None:
+            return self.forward_prices / self.strikes[:, None]
+        assert self.spot_price is not None
+        return np.full(self.maturity_dates.shape, self.spot_price) / self.strikes[:, None]
 
     @property
     def times_to_maturity(self) -> NDArray[np.float64]:
@@ -184,8 +195,8 @@ def compute_valid_mask(vol_grid: VolGrid) -> NDArray[np.bool_]:
         np.isfinite(vols)
         & np.isfinite(moneyness)
         & np.isfinite(maturities)
-        & (vols >= 0.05)
-        & (vols <= 1.50)
+        & (vols >= MIN_VOL)
+        & (vols <= MAX_VOL)
         & (moneyness > 0)
         & (maturities > 0)
     )
@@ -202,11 +213,12 @@ def compute_regression_sample(
     maturities = np.broadcast_to(vol_grid.times_to_maturity, moneyness.shape)
 
     valid = (
-        compute_valid_mask(vol_grid)
-        & (moneyness >= 0.70)
-        & (moneyness <= 1.30)
-        & (maturities >= 30.0 / 365.0)
-        & (maturities <= 1.0)
+        (vol_grid.implied_vols >= MIN_VOL)
+        & (vol_grid.implied_vols <= MAX_VOL)
+        & (moneyness >= MIN_MONEYNESS)
+        & (moneyness <= MAX_MONEYNESS)
+        & (maturities >= MIN_DAYS / 365.0)
+        & (maturities <= MAX_DAYS / 365.0)
     )
 
     X = np.column_stack((moneyness[valid], maturities[valid]))
@@ -241,10 +253,13 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
         else:
             return fullname
 
+    @classmethod
+    def resolve_model_id(cls, *, use_forwards: bool) -> str:
+        return cls.model_id() + ("_forward" if use_forwards else "")
+
     @property
     def fitted_model_id(self) -> str:
-        suffix = "_forward" if self.vol_grid.forward_prices is not None else ""
-        return self.model_id() + suffix
+        return self.resolve_model_id(use_forwards=self.vol_grid.forward_prices is not None)
 
     @property
     def product_name(self) -> str:
