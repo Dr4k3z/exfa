@@ -6,7 +6,7 @@ from sklearn.exceptions import FitFailedWarning
 
 from exfa.utils import TTM
 
-from .vol_surface import VolGrid, VolSurface, compute_regression_sample
+from .vol_surface import VolGrid, VolSurface
 
 
 class LSCTParameters(NamedTuple):
@@ -36,9 +36,7 @@ class LSCTVolSurface(VolSurface[LSCTParameters]):
 
     @override
     def _fit(self, vol_grid: VolGrid) -> LSCTParameters:
-        X, y, _ = compute_regression_sample(vol_grid)
-        parameters, self._x_mean, self._x_scale = self.solve_regression(X, y)
-        return parameters
+        X, y, _ = self.compute_sample(vol_grid)
 
     @staticmethod
     def solve_regression(

@@ -3,8 +3,7 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Iterator, Sequence
 from datetime import date as Date
-from itertools import batched
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 import numpy as np
@@ -20,7 +19,16 @@ from exfa.vol_surface.synthetic_forward import (
     compute_synthetic_forward_price,
     get_synthetic_forward_position,
 )
-lazy from exfa.vol_surface import LSCTVolSurface, LSTVolSurface, VolGrid, VolGridError
+lazy from exfa.vol_surface import (
+    FixedLSCTVolSurface,
+    FixedLSTVolSurface,
+    LSCTVolSurface,
+    LSTVolSurface,
+    VolGrid,
+    VolGridError,
+)
+
+SYNTHETIC_FORWARD_PRODUCTS = (".SPX", "0#.STOXX50E")
 
 
 def fetch_forward_prices(
@@ -45,7 +53,7 @@ def fetch_forward_prices(
             provider.get_products(product_id, columns=("name",)).get_column("name").item()
         )
 
-        if product_name not in (".SPX", "0#.STOXX50E"):
+        if product_name not in SYNTHETIC_FORWARD_PRODUCTS:
             raise ValueError(f"Synthetic forward estimation is not enabled for {product_name!r}")
 
         observations = get_synthetic_forward_position(
@@ -165,11 +173,14 @@ def fetch_vol_grids(
         yield grid
 
 
+ModelName = Literal["lst", "lsct", "fixed-lst", "fixed-lsct"]
+
+
 class CLIArgs(Namespace):
     products: list[str]
     start_date: Date | None
     end_date: Date | None
-    model: list[Literal["lst", "lsct"]]
+    model: ModelName
     data_source: Schema
     price_basis: Literal["spot", "forward"]
 
@@ -179,7 +190,7 @@ def parse_args() -> CLIArgs:
     parser.add_argument("--product", "--products", dest="products", nargs="+", default=["TSLA"])
     parser.add_argument("--start-date", type=Date.fromisoformat)
     parser.add_argument("--end-date", type=Date.fromisoformat)
-    parser.add_argument("--model", choices=["lst", "lsct"], nargs="+", default=["lst"])
+    parser.add_argument("--model", choices=get_args(ModelName), default="lst")
     parser.add_argument(
         "--data-source", type=str.lower, choices=list(VOL_FIT_TABLES), default="lseg"
     )
@@ -187,15 +198,26 @@ def parse_args() -> CLIArgs:
         "--price-basis",
         choices=["spot", "forward"],
         default="spot",
-        help="Use the LSEG close or Dolt forwards by expiry",
+        help="Use the LSEG close, Dolt forwards or supported synthetic index forwards",
     )
     args = parser.parse_args(namespace=CLIArgs())
     args.data_source = Schema(args.data_source)
+    if args.price_basis == "forward" and args.data_source != Schema.DOLT:
+        for product in args.products:
+            if product not in SYNTHETIC_FORWARD_PRODUCTS:
+                parser.error(f"Synthetic forward estimation is not enabled for {product!r}")
     return args
 
 
-def resolve_volsurface_model(model: str) -> type[LSTVolSurface | LSCTVolSurface]:
-    models = {"lst": LSTVolSurface, "lsct": LSCTVolSurface}
+def resolve_volsurface_model(
+    model: str,
+) -> type[LSTVolSurface | LSCTVolSurface | FixedLSTVolSurface | FixedLSCTVolSurface]:
+    models = {
+        "lst": LSTVolSurface,
+        "lsct": LSCTVolSurface,
+        "fixed-lst": FixedLSTVolSurface,
+        "fixed-lsct": FixedLSCTVolSurface,
+    }
     try:
         return models[model]
     except KeyError:

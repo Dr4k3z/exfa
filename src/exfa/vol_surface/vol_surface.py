@@ -41,11 +41,7 @@ class VolGrid:
 
     def __post_init__(self) -> None:
         if self.forward_prices is None:
-            if (
-                self.spot_price is None
-                or not np.isfinite(self.spot_price)
-                or self.spot_price <= 0
-            ):
+            if self.spot_price is None or not np.isfinite(self.spot_price) or self.spot_price <= 0:
                 raise VolGridError("Spot price must be finite and positive")
         elif self.spot_price is not None:
             raise VolGridError("Supply either spot or forward prices")
@@ -163,9 +159,7 @@ class VolGrid:
             raise VolGridError("No valid implied volatility observations")
 
         maturities = [
-            column
-            for column in grid.columns
-            if column not in (strike_column, option_type_column)
+            column for column in grid.columns if column not in (strike_column, option_type_column)
         ]
 
         return cls(
@@ -204,6 +198,8 @@ def compute_valid_mask(vol_grid: VolGrid) -> NDArray[np.bool_]:
 
 def compute_regression_sample(
     vol_grid: VolGrid,
+    *,
+    max_days: int = 365,
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
@@ -213,12 +209,11 @@ def compute_regression_sample(
     maturities = np.broadcast_to(vol_grid.times_to_maturity, moneyness.shape)
 
     valid = (
-        (vol_grid.implied_vols >= MIN_VOL)
-        & (vol_grid.implied_vols <= MAX_VOL)
-        & (moneyness >= MIN_MONEYNESS)
-        & (moneyness <= MAX_MONEYNESS)
-        & (maturities >= MIN_DAYS / 365.0)
-        & (maturities <= MAX_DAYS / 365.0)
+        compute_valid_mask(vol_grid)
+        & (moneyness >= 0.70)
+        & (moneyness <= 1.30)
+        & (maturities >= 30.0 / 365.0)
+        & (maturities <= max_days / 365.0)
     )
 
     X = np.column_stack((moneyness[valid], maturities[valid]))
@@ -232,6 +227,8 @@ class VolSurfaceParameters(Protocol):
 
 
 class VolSurface[ParametersT: VolSurfaceParameters](ABC):
+    max_days = 365
+
     def __init__(
         self,
         product_name: str,
@@ -304,12 +301,18 @@ class VolSurface[ParametersT: VolSurfaceParameters](ABC):
         valid = np.isfinite(observed) & (observed > 0)
         return float(np.sqrt(np.mean(self.get_residuals()[valid] ** 2)))
 
+    @classmethod
+    def compute_sample(
+        cls, vol_grid: VolGrid
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
+        return compute_regression_sample(vol_grid, max_days=cls.max_days)
+
     def get_in_sample_rmse(self) -> float:
-        _, _, mask = compute_regression_sample(self.vol_grid)
+        _, _, mask = self.compute_sample(self.vol_grid)
         return float(np.sqrt(np.mean(self.get_residuals()[mask] ** 2)))
 
     def get_out_of_sample_rmse(self) -> float:
-        _, _, in_sample = compute_regression_sample(self.vol_grid)
+        _, _, in_sample = self.compute_sample(self.vol_grid)
         valid = compute_valid_mask(self.vol_grid)
         mask = valid & ~in_sample
         if not np.any(mask):
