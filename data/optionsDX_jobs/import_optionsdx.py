@@ -64,9 +64,7 @@ def parse_option_quotes(
             if not values:
                 continue
             try:
-                row = dict(
-                    zip(columns, (value.strip() or None for value in values), strict=True)
-                )
+                row = dict(zip(columns, (value.strip() or None for value in values), strict=True))
                 quote_date = Date.fromisoformat(row["QUOTE_DATE"] or "")
                 expiry = Date.fromisoformat(row["EXPIRE_DATE"] or "")
                 if expiry not in maturities:
@@ -131,9 +129,7 @@ def group_option_files(files: list[Path], product_name: str | None) -> dict[str,
     for path in files:
         match = OPTION_FILE_NAME.fullmatch(path.stem)
         if match is None:
-            raise ValueError(
-                f"{path}: cannot infer the ticker from the filename. Set --product."
-            )
+            raise ValueError(f"{path}: cannot infer the ticker from the filename. Set --product.")
         grouped[match["ticker"].upper()].append(path)
     return dict(grouped)
 
@@ -167,7 +163,7 @@ def resolve_catalog_product(
     product_id = ids[0]
     if infer_product:
         provider.insert_dataframe_into_table(
-            tables_registry.ProductSymbols_Table,
+            tables_registry.LSEG_ProductSymbols_Table,
             pd.DataFrame(
                 [(Schema.OPTIONS_DX, symbol, product_id)],
                 columns=["source", "symbol", "product_id"],
@@ -178,9 +174,7 @@ def resolve_catalog_product(
             atomic=True,
         )
         if provider.find_product_symbols(symbol, Schema.OPTIONS_DX) != [product_id]:
-            raise ValueError(
-                f"{symbol}: OptionsDX symbol is already mapped to a different product"
-            )
+            raise ValueError(f"{symbol}: OptionsDX symbol is already mapped to a different product")
     name = str(provider.get_products(product_id, columns=("name",)).iloc[0, 0])
     return product.model_copy(update={"product_id": product_id, "name": name})
 
@@ -244,7 +238,7 @@ def upsert_quotes(
         for _, quote in batch
     )
     result = provider.insert_dataframe_into_table(
-        tables_registry.OptionsDXReferenceData_Table,
+        tables_registry.OptionsDX_ReferenceData_Table,
         frame,
         drop_unknown_columns=False,
         conflict_columns=("instrument_id", "date"),
@@ -271,9 +265,7 @@ def import_option_files(
         )
         logger.info("Importing %d OptionsDX file(s) for %s", len(paths), product.name)
         for file_number, path in enumerate(paths, start=1):
-            logger.info(
-                "%s file %d/%d: reading %s", product.name, file_number, len(paths), path
-            )
+            logger.info("%s file %d/%d: reading %s", product.name, file_number, len(paths), path)
             file_quotes = 0
             file_maturities = 0
             quotes = parse_option_quotes(path, product, exercise_type)
@@ -301,17 +293,13 @@ def import_option_files(
                 f"{file_maturities:,}",
             )
         if not inserted:
-            raise ValueError(
-                f"{product.name}: no populated option quotes in the selected files"
-            )
+            raise ValueError(f"{product.name}: no populated option quotes in the selected files")
     return inserted
 
 
 def main() -> None:
     parser = ArgumentParser(description="Import OptionsDX end-of-day options into PostgreSQL.")
-    parser.add_argument(
-        "paths", nargs="+", type=Path, help="Extracted folders or CSV/TXT files"
-    )
+    parser.add_argument("paths", nargs="+", type=Path, help="Extracted folders or CSV/TXT files")
     parser.add_argument(
         "--product",
         help="Catalog product name to use for all files (default: infer each ticker)",

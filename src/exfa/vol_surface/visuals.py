@@ -65,9 +65,9 @@ def plot_per_maturity[ParametersT: VolSurfaceParameters](
     ncols = min(ncols, n_maturities)
     nrows = ceil(n_maturities / ncols)
 
-    x = grid.moneyness if use_moneyness else grid.strikes
-    xlabel = "Moneyness (S/K)" if use_moneyness else "Strike"
-    atm = 1.0 if use_moneyness else grid.spot_price
+    prices = grid.compute_reference_prices(grid.times_to_maturity)
+    ratio = "F/K" if grid.forward_prices is not None else "S/K"
+    xlabel = f"Moneyness ({ratio})" if use_moneyness else "Strike"
 
     fig, axes = plt.subplots(
         nrows=nrows,
@@ -82,6 +82,8 @@ def plot_per_maturity[ParametersT: VolSurfaceParameters](
             ax.set_visible(False)
             continue
 
+        x = prices[j] / grid.strikes if use_moneyness else grid.strikes
+        atm = 1.0 if use_moneyness else prices[j]
         y = observed[:, j]
         y_hat = fitted[:, j]
         valid = np.isfinite(y) & (y > 0)

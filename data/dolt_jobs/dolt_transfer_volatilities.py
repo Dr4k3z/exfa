@@ -26,9 +26,9 @@ DATA_DIR = Path(__file__).resolve().parents[1]
 SCHEMA_FILE = DATA_DIR / "sql" / "dolt_option_schema.sql"
 FORWARD_KEYS = ("date", "act_symbol", "expiration")
 TRANSFERS = (
-    (tables_registry.DoltForwardPrice_Table, FORWARD_KEYS, ("price",)),
+    (tables_registry.Dolt_ForwardPrice_Table, FORWARD_KEYS, ("price",)),
     (
-        tables_registry.DoltVolatility_Table,
+        tables_registry.Dolt_Volatility_Table,
         (*FORWARD_KEYS, "strike", "call_put"),
         ("mid", "bid", "ask"),
     ),
@@ -114,9 +114,7 @@ def iter_date_chunks(
     chunk_start = max(first, start_date) if start_date is not None else first
     last = min(last, end_date) if end_date is not None else last
     while chunk_start <= last:
-        chunk_end = chunk_start + TimeDelta(
-            days=min(chunk_days - 1, (last - chunk_start).days)
-        )
+        chunk_end = chunk_start + TimeDelta(days=min(chunk_days - 1, (last - chunk_start).days))
         yield chunk_start, chunk_end
         if chunk_end == last:
             break
@@ -133,7 +131,7 @@ def register_dolt_catalog(
     create_products: bool,
 ) -> None:
     products = tables_registry.Products_Table.identifier
-    symbols = tables_registry.ProductSymbols_Table.identifier
+    symbols = tables_registry.LSEG_ProductSymbols_Table.identifier
     maturities = tables_registry.Maturities_Table.identifier
     instruments = tables_registry.Instruments_Table.identifier
     rows = connection.execute(
@@ -243,16 +241,14 @@ def register_existing_catalog(connection: Connection, args: Namespace) -> None:
             ).fetchone()
         if bounds is None or bounds[0] is None:
             continue
-        for start, end in iter_date_chunks(
-            bounds, args.start_date, args.end_date, args.chunk_days
-        ):
+        for start, end in iter_date_chunks(bounds, args.start_date, args.end_date, args.chunk_days):
             with connection.transaction():
                 register_dolt_catalog(
                     connection,
                     table,
                     start,
                     end,
-                    has_options=table == tables_registry.DoltVolatility_Table,
+                    has_options=table == tables_registry.Dolt_Volatility_Table,
                     create_products=args.create_products,
                 )
 
@@ -279,7 +275,7 @@ def transfer_table(
     projection = ", ".join(f"`{column}`" for column in columns)
     identifiers = sql.SQL(", ").join(map(sql.Identifier, columns))
     key_identifiers = sql.SQL(", ").join(map(sql.Identifier, keys))
-    stage = tables_registry.DoltTransferStage_Table
+    stage = tables_registry.Dolt_TransferStage_Table
     copy_query = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT CSV, ENCODING 'UTF8')").format(
         stage.identifier, identifiers
     )
@@ -343,7 +339,7 @@ def transfer_table(
                     stage,
                     chunk_start,
                     chunk_end,
-                    has_options=table == tables_registry.DoltVolatility_Table,
+                    has_options=table == tables_registry.Dolt_Volatility_Table,
                     create_products=create_products,
                 )
             transferred += frame.height

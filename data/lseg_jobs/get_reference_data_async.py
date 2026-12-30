@@ -40,9 +40,7 @@ def load_product_names() -> list[str]:
         return get_usd_product_names(provider)
 
 
-def load_instrument_ids(
-    product_name: str, maturity_date: Date | None = None
-) -> dict[str, UUID]:
+def load_instrument_ids(product_name: str, maturity_date: Date | None = None) -> dict[str, UUID]:
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         product_ids = provider.find_products(product_name)
         maturity_ids = provider.find_maturities(
@@ -59,7 +57,7 @@ def load_instrument_ids(
 
 
 def write_ref_data_to_postgres(df: pl.DataFrame) -> int:
-    table = tables_registry.OptionReferenceData_Table
+    table = tables_registry.LSEG_OptionReferenceData_Table
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         result = provider.insert_dataframe_into_table(
             table,
@@ -87,9 +85,7 @@ def parse_observations(
 
         for record in payload.iter_records():
             try:
-                observation = RefData.model_validate(
-                    {**record, "instrument_id": instrument_id}
-                )
+                observation = RefData.model_validate({**record, "instrument_id": instrument_id})
             except ValidationError as error:
                 rejected += 1
                 logger.debug(f"Invalid observation for {payload.ric}: {error}")
@@ -235,9 +231,7 @@ def main() -> None:
     )
 
     saved = asyncio.run(
-        process_products(
-            product_names, args.maturity_date, start_date, end_date, args.batch_size
-        )
+        process_products(product_names, args.maturity_date, start_date, end_date, args.batch_size)
     )
 
     elapsed = perf_counter() - started

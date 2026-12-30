@@ -34,9 +34,9 @@ from exfa.utils import log_method, logger
 from .adapters import Adapter, PandasAdapter
 
 OPTION_REFERENCE_TABLES = {
-    Schema.LSEG: tables_registry.OptionReferenceData_Table,
-    Schema.OPTIONS_DX: tables_registry.OptionsDXReferenceData_Table,
-    Schema.DOLT: tables_registry.DoltReferenceData_View,
+    Schema.LSEG: tables_registry.LSEG_OptionReferenceData_Table,
+    Schema.OPTIONS_DX: tables_registry.OptionsDX_ReferenceData_Table,
+    Schema.DOLT: tables_registry.Dolt_ReferenceData_View,
 }
 
 
@@ -235,9 +235,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return sql.SQL(", ").join(map(sql.Identifier, selected))
 
     @staticmethod
-    def normalize_filter[V](
-        values: V | Sequence[V] | None, scalar_type: type[V]
-    ) -> list[V] | None:
+    def normalize_filter[V](values: V | Sequence[V] | None, scalar_type: type[V]) -> list[V] | None:
         if values is None:
             return None
         if isinstance(values, scalar_type):
@@ -266,20 +264,14 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
 
         inserted = 0
         rejected: list[InsertResult.RejectedRow] = []
-        keys = (
-            (conflict_columns,)
-            if isinstance(conflict_columns, str)
-            else tuple(conflict_columns)
-        )
+        keys = (conflict_columns,) if isinstance(conflict_columns, str) else tuple(conflict_columns)
         preserve_nulls = (
             {preserve_null_columns}
             if isinstance(preserve_null_columns, str)
             else set(preserve_null_columns)
         )
         immutable = (
-            {immutable_columns}
-            if isinstance(immutable_columns, str)
-            else set(immutable_columns)
+            {immutable_columns} if isinstance(immutable_columns, str) else set(immutable_columns)
         )
         conn = self.connection
         with conn.transaction(), conn.cursor() as cur:
@@ -328,9 +320,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                         )
                     assignments.append(sql.SQL("{} = {}").format(identifier, incoming))
                 if assignments:
-                    query += sql.SQL(" DO UPDATE SET {}").format(
-                        sql.SQL(", ").join(assignments)
-                    )
+                    query += sql.SQL(" DO UPDATE SET {}").format(sql.SQL(", ").join(assignments))
                 else:
                     query += sql.SQL(" DO NOTHING")
 
@@ -371,9 +361,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             if not isinstance(query, sql.SQL):
                 raise TypeError("Table placeholders require a SQL template")
 
-            query = query.format(
-                *(sql.Identifier(table.schema, table.base) for table in tables)
-            )
+            query = query.format(*(sql.Identifier(table.schema, table.base) for table in tables))
 
         connection = self.connection
 
@@ -467,11 +455,9 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             ORDER BY product_id
         """).format(
             self.build_projection(EquityTRBC, columns),
-            tables_registry.EquityTRBC_Table.identifier,
+            tables_registry.LSEG_EquityTRBC_Table.identifier,
         )
-        return self.read_query(
-            query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)}
-        )
+        return self.read_query(query, {"ids": PostgresProvider.normalize_filter(product_ids, UUID)})
 
     @log_method
     def get_value_fundamentals(
@@ -503,7 +489,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             ORDER BY date, product_id
         """).format(
             self.build_projection(EquityFundamental, columns),
-            tables_registry.EquityFundamentals_Table.identifier,
+            tables_registry.LSEG_EquityFundamentals_Table.identifier,
         )
 
         params = {
@@ -544,7 +530,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             ORDER BY date, product_id
         """).format(
             self.build_projection(EquityPrice, columns),
-            tables_registry.EquityPrices_Table.identifier,
+            tables_registry.LSEG_EquityPrices_Table.identifier,
         )
 
         params = {
@@ -589,7 +575,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             FROM {}
             WHERE source = %(source)s AND symbol = ANY(%(symbols)s::text[])
             ORDER BY product_id
-        """).format(tables_registry.ProductSymbols_Table.identifier)
+        """).format(tables_registry.LSEG_ProductSymbols_Table.identifier)
         names = self.normalize_filter(symbols, str)
         return self._find_catalog_ids(
             query, {"source": schema, "symbols": [name.strip() for name in names or ()]}
@@ -639,9 +625,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             and max_maturity_date is not None
             and min_maturity_date > max_maturity_date
         ):
-            raise ValueError(
-                "Minimum maturity date must be on or before maximum maturity date"
-            )
+            raise ValueError("Minimum maturity date must be on or before maximum maturity date")
 
         query = sql.SQL("""
             SELECT maturity_id
@@ -877,6 +861,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         start_date: Date,
         end_date: Date,
         model_id: str,
+        schema: Schema = Schema.LSEG,
     ) -> T:
         query = sql.SQL("""
             SELECT
@@ -889,7 +874,7 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 AND product_id = ANY(%(ids)s::UUID[])
                 AND model_id = %(model_id)s
             ORDER BY date, product_id, parameter_name
-        """).format(tables_registry.VolFit_Table.identifier)
+        """).format(tables_registry.VOL_FIT_TABLES[schema].identifier)
 
         params = {
             "start_date": start_date,
@@ -905,3 +890,46 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
             columns="parameter_name",
             values="parameter_value",
         )
+
+    @log_method
+    def get_forward_prices(
+        self,
+        maturity_ids: UUID | Sequence[UUID],
+        start_date: Date,
+        end_date: Date,
+        schema: Schema = Schema.DOLT,
+    ) -> T:
+        if schema == Schema.DOLT:
+            table = tables_registry.Dolt_ForwardPrices_View
+        else:
+            raise NotImplementedError("Forward prices are only available for Dolt")
+
+        query = sql.SQL(
+            """
+            SELECT
+                f.date,
+                p.name,
+                m.maturity_date,
+                f.price
+            FROM {} f
+            JOIN {} m
+            ON f.maturity_id = m.maturity_id
+            JOIN {} p
+            ON m.product_id = p.product_id
+            WHERE
+                f.date BETWEEN %(start_date)s AND %(end_date)s
+                AND f.maturity_id = ANY(%(ids)s::UUID[])
+            ORDER BY f.date, m.maturity_date
+            """
+        ).format(
+            table.identifier,
+            tables_registry.Maturities_Table.identifier,
+            tables_registry.Products_Table.identifier,
+        )
+
+        params = {
+            "start_date": start_date,
+            "end_date": end_date,
+            "ids": self.normalize_filter(maturity_ids, UUID),
+        }
+        return self.read_query(query, params)
