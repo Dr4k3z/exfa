@@ -37,6 +37,14 @@ class LSCTVolSurface(VolSurface[LSCTParameters]):
     @override
     def _fit(self, vol_grid: VolGrid) -> LSCTParameters:
         X, y, _ = self.compute_sample(vol_grid)
+        parameters, self._x_mean, self._x_scale = self.solve_regression(X, y)
+        return parameters
+
+    @classmethod
+    def fit_sample(
+        cls, X: NDArray[np.float64], y: NDArray[np.float64]
+    ) -> LSCTParameters:
+        return cls.solve_regression(X, y)[0]
 
     @staticmethod
     def solve_regression(

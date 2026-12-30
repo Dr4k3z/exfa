@@ -199,7 +199,7 @@ def compute_valid_mask(vol_grid: VolGrid) -> NDArray[np.bool_]:
 def compute_regression_sample(
     vol_grid: VolGrid,
     *,
-    max_days: int = 365,
+    max_days: int = MAX_DAYS,
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
@@ -209,10 +209,11 @@ def compute_regression_sample(
     maturities = np.broadcast_to(vol_grid.times_to_maturity, moneyness.shape)
 
     valid = (
-        compute_valid_mask(vol_grid)
-        & (moneyness >= 0.70)
-        & (moneyness <= 1.30)
-        & (maturities >= 30.0 / 365.0)
+        (vol_grid.implied_vols >= MIN_VOL)
+        & (vol_grid.implied_vols <= MAX_VOL)
+        & (moneyness >= MIN_MONEYNESS)
+        & (moneyness <= MAX_MONEYNESS)
+        & (maturities >= MIN_DAYS / 365.0)
         & (maturities <= max_days / 365.0)
     )
 
@@ -227,7 +228,7 @@ class VolSurfaceParameters(Protocol):
 
 
 class VolSurface[ParametersT: VolSurfaceParameters](ABC):
-    max_days = 365
+    max_days = MAX_DAYS
 
     def __init__(
         self,

@@ -37,22 +37,35 @@ class FixedReferenceVolSurface[ParametersT: (LSTParameters, LSCTParameters)](
 
     @override
     def _fit(self, vol_grid: VolGrid) -> ParametersT:
-        X, y, mask = self.compute_sample(vol_grid)
-        if y.size < len(self.parameter_type._fields):
+        X, y, _ = self.compute_sample(vol_grid)
+        return self.fit_sample(X, y)
+
+    @classmethod
+    def fit_sample(
+        cls, X: NDArray[np.float64], y: NDArray[np.float64]
+    ) -> ParametersT:
+        """
+        Fit the fixed window within a shared sample of eligible option quotes.
+        """
+
+        # The batch query also supplies longer maturities for standard LST and LSCT.
+        within_window = X[:, 1] <= cls.max_days / 365.0
+        if not within_window.all():
+            X, y = X[within_window], y[within_window]
+        if y.size < len(cls.parameter_type._fields):
             raise FitFailedWarning("Insufficient volatility observations")
 
-        ratios = vol_grid.moneyness
-        at_money = (mask & (ratios <= 1)).any(axis=0) & (mask & (ratios >= 1)).any(axis=0)
-        times = vol_grid.times_to_maturity[at_money]
-        reference = self.reference_days / 365.0
-        if times.size < 2 or not times.min() <= reference <= times.max():
+        ratios, maturities = X.T
+        times = np.intersect1d(maturities[ratios <= 1], maturities[ratios >= 1])
+        reference = cls.reference_days / 365.0
+        if times.size < 2 or not times[0] <= reference <= times[-1]:
             raise FitFailedWarning("Need two ATM-supported expiries spanning 45 days")
 
-        design = self.compute_design(X[:, 0], X[:, 1])
+        design = cls.compute_design(ratios, maturities)
         coefficients, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
         if rank < design.shape[1]:
             raise FitFailedWarning("Cannot uniquely estimate a rank-deficient surface")
-        return self.parameter_type(*coefficients)
+        return cls.parameter_type(*coefficients)
 
     @override
     def predict(

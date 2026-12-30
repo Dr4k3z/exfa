@@ -29,11 +29,19 @@ class LSTVolSurface(VolSurface[LSTParameters]):
     ) -> None:
         super().__init__(product_name, vol_grid, ttm_convention)
         self._x_mean = np.zeros(2, dtype=np.float64)
-        self._y_mean = np.float64(0.0)
+        self._x_scale = np.ones(2, dtype=np.float64)
 
     @override
     def _fit(self, vol_grid: VolGrid) -> LSTParameters:
         X, y, _ = self.compute_sample(vol_grid)
+        parameters, self._x_mean, self._x_scale = self.solve_regression(X, y)
+        return parameters
+
+    @classmethod
+    def fit_sample(
+        cls, X: NDArray[np.float64], y: NDArray[np.float64]
+    ) -> LSTParameters:
+        return cls.solve_regression(X, y)[0]
 
     @staticmethod
     def solve_regression(

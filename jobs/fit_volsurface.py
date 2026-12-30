@@ -3,10 +3,12 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Iterator, Sequence
 from datetime import date as Date
+from itertools import batched
 from typing import Literal, get_args
 from uuid import UUID
 
 import numpy as np
+from numpy.typing import NDArray
 from sklearn.exceptions import FitFailedWarning
 lazy import polars as pl
 
@@ -19,6 +21,7 @@ from exfa.vol_surface.synthetic_forward import (
     compute_synthetic_forward_price,
     get_synthetic_forward_position,
 )
+from exfa.vol_surface.vol_surface import compute_regression_sample
 lazy from exfa.vol_surface import (
     FixedLSCTVolSurface,
     FixedLSTVolSurface,
@@ -176,13 +179,25 @@ def fetch_vol_grids(
 ModelName = Literal["lst", "lsct", "fixed-lst", "fixed-lsct"]
 
 
+type SurfaceModel = type[LSTVolSurface | LSCTVolSurface | FixedLSTVolSurface | FixedLSCTVolSurface]
+
+
 class CLIArgs(Namespace):
     products: list[str]
     start_date: Date | None
     end_date: Date | None
-    model: ModelName
+    models: list[ModelName]
     data_source: Schema
     price_basis: Literal["spot", "forward"]
+
+    @property
+    def model(self) -> ModelName:
+        """
+        Preserve single-model access for callers requesting exactly one model.
+        """
+
+        (model,) = self.models
+        return model
 
 
 def parse_args() -> CLIArgs:
@@ -190,7 +205,9 @@ def parse_args() -> CLIArgs:
     parser.add_argument("--product", "--products", dest="products", nargs="+", default=["TSLA"])
     parser.add_argument("--start-date", type=Date.fromisoformat)
     parser.add_argument("--end-date", type=Date.fromisoformat)
-    parser.add_argument("--model", choices=get_args(ModelName), default="lst")
+    parser.add_argument(
+        "--model", dest="models", choices=get_args(ModelName), nargs="+", default=["lst"]
+    )
     parser.add_argument(
         "--data-source", type=str.lower, choices=list(VOL_FIT_TABLES), default="lseg"
     )
@@ -209,9 +226,7 @@ def parse_args() -> CLIArgs:
     return args
 
 
-def resolve_volsurface_model(
-    model: str,
-) -> type[LSTVolSurface | LSCTVolSurface | FixedLSTVolSurface | FixedLSCTVolSurface]:
+def resolve_volsurface_model(model: str) -> SurfaceModel:
     models = {
         "lst": LSTVolSurface,
         "lsct": LSCTVolSurface,
@@ -227,27 +242,54 @@ def resolve_volsurface_model(
 type FitRow = tuple[Date, str, str, str, float]
 
 
-def compute_fit_rows(
+def iter_regression_samples(
     provider: PostgresProvider[pl.DataFrame],
     products: dict[UUID, str],
     days: Sequence[Date],
     schema: Schema,
-    price_basis: Literal["spot", "forward"],
-    models: Sequence[type[LSTVolSurface | LSCTVolSurface]],
-) -> Iterator[FitRow]:
-    if price_basis not in ("spot", "forward"):
-        raise ValueError(f"Unknown price basis {price_basis!r}")
-    use_forwards = price_basis == "forward"
-    model_ids = {model: model.resolve_model_id(use_forwards=use_forwards) for model in models}
+    use_forwards: bool,
+) -> Iterator[tuple[UUID, Date, NDArray[np.float64], NDArray[np.float64]]]:
+    if not days:
+        return
+    if use_forwards and schema != Schema.DOLT:
+        # Synthetic forwards depend on put-call quotes and are computed in Python.
+        requested = set(days)
+        for product_id in products:
+            for grid in fetch_vol_grids(
+                provider, product_id, min(days), max(days), schema, "forward"
+            ):
+                if grid.date in requested:
+                    X, y, _ = compute_regression_sample(grid)
+                    yield product_id, grid.date, X, y
+        return
+
     samples = provider.request_vol_surface_samples(
         list(products), days, schema, use_forwards=use_forwards
     )
     for product_id, day, ratios, durations, vols in samples:
         X = np.column_stack((ratios, np.asarray(durations, dtype=np.float64) / 365.0))
         y = np.asarray(vols, dtype=np.float64)
+        yield product_id, day, X, y
+
+
+def compute_fit_rows(
+    provider: PostgresProvider[pl.DataFrame],
+    products: dict[UUID, str],
+    days: Sequence[Date],
+    schema: Schema,
+    price_basis: Literal["spot", "forward"],
+    models: Sequence[SurfaceModel],
+) -> Iterator[FitRow]:
+    if price_basis not in ("spot", "forward"):
+        raise ValueError(f"Unknown price basis {price_basis!r}")
+    use_forwards = price_basis == "forward"
+    model_ids = {model: model.resolve_model_id(use_forwards=use_forwards) for model in models}
+    for product_id, day, X, y in iter_regression_samples(
+        provider, products, days, schema, use_forwards
+    ):
         for model, model_id in model_ids.items():
             try:
-                parameters, _, _ = model.solve_regression(X, y)
+                parameters = model.fit_sample(X, y)
             except FitFailedWarning as err:
                 logger.debug(f"Skipping {model_id} for {products[product_id]} on {day}: {err}")
                 continue
@@ -261,7 +303,7 @@ def fit_vol_surfaces(
     days: Sequence[Date],
     schema: Schema,
     price_basis: Literal["spot", "forward"],
-    models: Sequence[type[LSTVolSurface | LSCTVolSurface]],
+    models: Sequence[SurfaceModel],
 ) -> None:
     """
     Limit memory and transaction size to 320 product-days per batch.
@@ -301,7 +343,7 @@ if __name__ == "__main__":
     args = parse_args()
     start_date = args.start_date or get_last_trading_day(TradingCalendar.NASDAQ, n_last=3)
     end_date = args.end_date or get_last_trading_day(TradingCalendar.NASDAQ, n_last=2)
-    models = [resolve_volsurface_model(name) for name in dict.fromkeys(args.model)]
+    models = [resolve_volsurface_model(name) for name in dict.fromkeys(args.models)]
     if start_date > end_date:
         raise ValueError("Start date must be on or before end date")
     days = get_trading_days(start_date, end_date, TradingCalendar.NASDAQ)
