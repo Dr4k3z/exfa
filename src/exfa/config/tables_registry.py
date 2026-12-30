@@ -71,3 +71,10 @@ VOL_FIT_TABLES = {
     Schema.OPTIONS_DX: OptionsDX_VolFit_Table,
     Schema.DOLT: Dolt_VolFit_Table,
 }
+
+OptionCoverage_Table = PostgresTable(
+    database=Database.EXFA, schema=Schema.LSEG, base="ref_data_coverage"
+)
+BulkUpsertStage_Table = PostgresTable(
+    database=Database.EXFA, schema="pg_temp", base="bulk_upsert_stage"
+)

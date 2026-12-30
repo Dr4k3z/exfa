@@ -159,6 +159,31 @@ RIC. For historical chain membership outside the supplied grid, LSEG offers
 Historical Chain Resolution with a Tick History entitlement.
 [LSEG Historical Chain Resolution tutorial](https://developers.lseg.com/en/api-catalog/refinitiv-tick-history/refinitiv-tick-history-rth-rest-api/tutorials/rest-api-tutorials/rest-api-tutorial-15--historical-chain-constituents-search)
 
+## Load option reference data
+
+Apply [the LSEG schema](sql/lseg_option_schema.sql) on PostgreSQL 14 or newer
+before running either entry point. The async job defaults to all USD products
+and the two most recent completed NASDAQ sessions.
+
+```sh
+uv run data/lseg_jobs/get_reference_data_async.py --product AAPL --start-date 2026-12-21 --end-date 2026-12-22
+```
+
+Both scripts use one pipeline. Filter by `--maturity-date` or `--rics` to
+limit the catalog selection. The defaults allow eight concurrent requests,
+four starts per second and three retries for transient errors. Tune these
+with `--max-concurrency`, `--requests-per-second` and `--max-retries`.
+Persistent throttling stops the job after completed work drains.
+`--write-batch-size` (also `--batch-size`) now targets observations per
+flush, defaulting to 10,000. The writer also flushes every five seconds.
+
+The first run fetches the requested range through each contract's expiry,
+including dates loaded before coverage tracking. Subsequent runs skip
+completed intervals recorded in `lseg.ref_data_coverage`, including successful
+empty responses and days without implied volatility. Today's date remains
+open. Rerun to resume partial ingestion. Use `--refresh` to recheck covered
+dates for corrections, including when retrying a failed refresh.
+
 ## Load daily option prices
 
 ```sh

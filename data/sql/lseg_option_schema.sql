@@ -40,4 +40,11 @@ CREATE TABLE IF NOT EXISTS lseg.ref_data (
     PRIMARY KEY (instrument_id, date)
 );
 
+CREATE TABLE IF NOT EXISTS lseg.ref_data_coverage (
+    instrument_id UUID REFERENCES catalog.instruments(instrument_id) ON DELETE CASCADE,
+    lseg_ric TEXT NOT NULL,
+    periods DATEMULTIRANGE NOT NULL,
+    PRIMARY KEY (instrument_id, lseg_ric)
+);
+
 COMMIT;

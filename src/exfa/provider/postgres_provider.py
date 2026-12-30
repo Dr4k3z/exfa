@@ -255,11 +255,13 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         immutable_columns: str | Sequence[str] = (),
         *,
         atomic: bool = False,
+        use_copy: bool = False,
     ) -> InsertResult:
         """
         Write dataframe rows and report rejected rows by zero-based position.
         Immutable columns are inserted once and excluded from conflict updates.
         Atomic writes execute as a batch and roll back if any row fails.
+        For bulk writes, stage the selected columns with COPY before merging.
         """
 
         inserted = 0
@@ -304,6 +306,23 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 query = sql.SQL("INSERT INTO {} DEFAULT VALUES").format(target)
                 rows = repeat((), len(df))
 
+            stage = tables_registry.BulkUpsertStage_Table.identifier
+            if use_copy:
+                if not columns or not atomic:
+                    raise ValueError("COPY requires an atomic write with selected columns")
+                projection = sql.SQL(", ").join(map(sql.Identifier, columns))
+                cur.execute(
+                    sql.SQL(
+                        "CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA"
+                    ).format(stage, projection, table.identifier)
+                )
+                with cur.copy(sql.SQL("COPY {} FROM STDIN").format(stage)) as copy:
+                    for row in rows:
+                        copy.write_row(row)
+                query = sql.SQL("INSERT INTO {} ({}) SELECT * FROM {}").format(
+                    target, projection, stage
+                )
+
             if keys:
                 query += sql.SQL(" ON CONFLICT ({})").format(
                     sql.SQL(", ").join(map(sql.Identifier, keys))
@@ -324,6 +343,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 else:
                     query += sql.SQL(" DO NOTHING")
 
+            if use_copy:
+                cur.execute(query)
+                count = cur.rowcount
+                cur.execute(sql.SQL("DROP TABLE {}").format(stage))
+                return InsertResult(count, [])
             if atomic:
                 cur.executemany(query, rows)
                 return InsertResult(cur.rowcount, [])
@@ -339,6 +363,124 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                     inserted += cur.rowcount
 
         return InsertResult(inserted, rejected)
+
+    def bulk_upsert_dataframe(
+        self,
+        table: PostgresTable,
+        df: pl.DataFrame,
+        conflict_columns: Sequence[str],
+        *,
+        preserve_null_columns: Sequence[str] = (),
+        immutable_columns: Sequence[str] = (),
+    ) -> InsertResult:
+        """
+        Merge a frame atomically, isolating bad rows only after a failed batch.
+        """
+
+        def write(batch: pl.DataFrame, atomic: bool) -> InsertResult:
+            return self.insert_dataframe_into_table(
+                table,
+                batch,
+                drop_unknown_columns=False,
+                conflict_columns=conflict_columns,
+                preserve_null_columns=preserve_null_columns,
+                immutable_columns=immutable_columns,
+                atomic=atomic,
+                use_copy=atomic and batch.height >= 1000,
+            )
+
+        with self.connection.transaction():
+            try:
+                return write(df, True)
+            except (
+                psycopg.DataError,
+                psycopg.IntegrityError,
+                psycopg.errors.CardinalityViolation,
+            ):
+                # The nested transaction has rolled back, including any staging table.
+                return write(df, False)
+
+    def find_reference_windows(
+        self,
+        start_date: Date,
+        end_date: Date,
+        *,
+        product: str | None = None,
+        maturity_date: Date | None = None,
+        rics: str | Sequence[str] | None = None,
+        refresh: bool = False,
+    ) -> list[tuple[UUID, str, Date, Date]]:
+        """
+        Find inclusive gaps in successfully fetched history, capped at expiry.
+        """
+
+        if end_date < start_date:
+            raise ValueError("End date must be on or after start date")
+
+        query = sql.SQL("""
+            SELECT i.instrument_id, i.lseg_ric, lower(gap), upper(gap) - 1
+            FROM {} p JOIN {} m USING (product_id) JOIN {} i USING (maturity_id)
+            LEFT JOIN {} c USING (instrument_id, lseg_ric)
+            CROSS JOIN LATERAL unnest(
+                datemultirange(daterange(%(start)s,
+                    greatest(%(start)s, least(%(end)s, m.maturity_date)), '[]'))
+                - CASE WHEN %(refresh)s THEN datemultirange()
+                       ELSE coalesce(c.periods, datemultirange()) END
+            ) AS windows(gap)
+            WHERE m.maturity_date >= %(start)s
+              AND (%(maturity)s::date IS NULL OR m.maturity_date = %(maturity)s)
+              AND CASE WHEN %(product)s::text IS NULL THEN p.underlying_currency = 'US Dollar'
+                       ELSE p.name = %(product)s END
+              AND nullif(btrim(i.lseg_ric), '') IS NOT NULL
+              AND (%(rics)s::text[] IS NULL OR i.lseg_ric = ANY(%(rics)s))
+            ORDER BY p.name, m.maturity_date, i.instrument_id, lower(gap)
+        """).format(
+            tables_registry.Products_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
+            tables_registry.Instruments_Table.identifier,
+            tables_registry.OptionCoverage_Table.identifier,
+        )
+        with self.connection.transaction(), self.connection.cursor() as cursor:
+            cursor.execute(
+                query,
+                {
+                    "start": start_date,
+                    "end": end_date,
+                    "refresh": refresh,
+                    "product": product,
+                    "maturity": maturity_date,
+                    "rics": self.normalize_filter(rics, str),
+                },
+            )
+            return [(key, ric, first, last) for key, ric, first, last in cursor]
+
+    def save_reference_batch(
+        self, frame: pl.DataFrame, windows: Sequence[tuple[UUID, str, Date, Date]]
+    ) -> InsertResult:
+        """
+        Commit observations and completed intervals together, leaving rejected windows retryable.
+        """
+
+        query = sql.SQL("""
+            INSERT INTO {} AS existing (instrument_id, lseg_ric, periods)
+            VALUES (%s, %s, datemultirange(daterange(%s, %s, '[]')))
+            ON CONFLICT (instrument_id, lseg_ric) DO UPDATE
+            SET periods = existing.periods + EXCLUDED.periods
+        """).format(tables_registry.OptionCoverage_Table.identifier)
+        with self.connection.transaction(), self.connection.cursor() as cursor:
+            result = (
+                self.bulk_upsert_dataframe(
+                    tables_registry.LSEG_OptionReferenceData_Table,
+                    frame,
+                    ("instrument_id", "date"),
+                    preserve_null_columns=frame.columns,
+                )
+                if frame.height
+                else InsertResult(0, [])
+            )
+            rejected = {frame["instrument_id"][row.position] for row in result.rejected_rows}
+            cursor.executemany(query, (w for w in windows if str(w[0]) not in rejected))
+            return result
 
     def read_query(
         self,

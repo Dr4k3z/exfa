@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import date as Date
@@ -11,12 +12,14 @@ from datetime import timedelta as TimeDelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from itertools import batched
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Self, cast, overload
 
+import httpx
 import lseg.data as ld
 from lseg.data.content import fundamental_and_reference, historical_pricing, search
 from lseg.data.content.historical_pricing import Intervals
-from lseg.data.errors import EndpointError, LDError
+from lseg.data.errors import EndpointError, LDError, SessionError
 from lseg.data.session import Session
 from pydantic import ValidationError
 lazy import pandas as pd
@@ -30,7 +33,14 @@ from exfa.utils.logger import logger
 
 from .content_layer import ContentDefinition, ContentExecutor, ContentResponse
 from .errors import LsegSchemaError
-from .payload import HistoricalPayload, Payload, ReferencePayload, SearchPayload, iter_payloads
+from .payload import (
+    HistoricalPayload,
+    Payload,
+    ReferencePayload,
+    SearchPayload,
+    iter_payloads,
+    iter_raw_payloads,
+)
 
 if TYPE_CHECKING:
     from exfa.data_model.utils import ExerciseType, OptionType
@@ -69,6 +79,22 @@ class LsegConfig:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalRequest[T]:
+    key: T
+    ric: str
+    start_date: Date
+    end_date: Date
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalResult[T]:
+    request: HistoricalRequest[T]
+    elapsed: float
+    payload: HistoricalPayload | None = None
+    error: Exception | None = None
+
+
 class LsegDataProvider[T = pd.DataFrame]:
     """
     LSEG ingestion client with a stable time-series contract.
@@ -85,6 +111,8 @@ class LsegDataProvider[T = pd.DataFrame]:
         adapter: None = None,
         verbose: bool = False,
         max_concurrency: int = 5,
+        requests_per_second: float | None = None,
+        max_retries: int = 0,
     ) -> None: ...
 
     @overload
@@ -95,6 +123,8 @@ class LsegDataProvider[T = pd.DataFrame]:
         adapter: Adapter[T],
         verbose: bool = False,
         max_concurrency: int = 5,
+        requests_per_second: float | None = None,
+        max_retries: int = 0,
     ) -> None: ...
 
     def __init__(
@@ -103,11 +133,13 @@ class LsegDataProvider[T = pd.DataFrame]:
         adapter: Adapter[T] | None = None,
         verbose: bool = False,
         max_concurrency: int = 5,
+        requests_per_second: float | None = None,
+        max_retries: int = 0,
     ) -> None:
         self.config = config if config is not None else LsegConfig.from_env()
         self._session: Session | None = None
         self._adapter = adapter if adapter is not None else cast(Adapter[T], PandasAdapter())
-        self._executor = ContentExecutor(max_concurrency)
+        self._executor = ContentExecutor(max_concurrency, requests_per_second, max_retries)
         self._verbose = verbose
 
     def open(self) -> Self:
@@ -121,6 +153,7 @@ class LsegDataProvider[T = pd.DataFrame]:
 
     def close(self) -> None:
         if self._session is not None:
+            self._executor.reset()
             self._session.close()
             self._session = None
 
@@ -270,6 +303,62 @@ class LsegDataProvider[T = pd.DataFrame]:
             universe, start_date, end_date, fields, interval
         )
         return await self.get_data_async(definition, HistoricalPayload)
+
+    @property
+    def retries(self) -> int:
+        return self._executor.retries
+
+    @property
+    def throttles(self) -> int:
+        return self._executor.throttles
+
+    async def iter_historical_payloads_async[K](
+        self,
+        requests: Iterable[HistoricalRequest[K]],
+        fields: Sequence[str] | None = None,
+        interval: str = Intervals.DAILY,
+    ) -> AsyncGenerator[HistoricalResult[K]]:
+        """
+        Stream individual RIC outcomes, including empty responses and recoverable failures.
+        """
+
+        async def fetch(request: HistoricalRequest[K]) -> HistoricalResult[K]:
+            definition = self._historical_definition(
+                [request.ric], request.start_date, request.end_date, fields, interval
+            )
+            started = perf_counter()
+            try:
+                response = await self._executor.execute_async(definition, self.session)
+                if not response.is_success or bool(response.errors):
+                    raise LsegSchemaError(f"Historical request failed {response.errors}")
+                records = list(iter_raw_payloads(response.data.raw))
+                if len(records) != 1:
+                    raise LsegSchemaError(
+                        f"Expected one historical payload, received {len(records)}"
+                    )
+                payload = HistoricalPayload.model_validate(records[0])
+                if payload.ric != request.ric or bool(payload.status):
+                    raise LsegSchemaError(
+                        f"Unexpected historical response {payload.ric} {payload.status}"
+                    )
+                return HistoricalResult(request, perf_counter() - started, payload)
+            except SessionError:
+                raise
+            except (
+                LDError,
+                httpx.HTTPError,
+                TimeoutError,
+                ValidationError,
+                LsegSchemaError,
+            ) as error:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                if str(status or getattr(error, "code", "")) in {"401", "403", "429"}:
+                    raise
+                return HistoricalResult(request, perf_counter() - started, error=error)
+
+        async with aclosing(self._executor.iter_completed(fetch, requests)) as results:
+            async for result in results:
+                yield result
 
     def request_reference_payloads(
         self,
