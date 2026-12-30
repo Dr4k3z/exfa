@@ -107,7 +107,8 @@ uv run data/lseg_jobs/set_up/get_maturities.py --product AAPL --year 2027
 The job generates 12 standard US monthly expiry dates per year, accounting
 for Good Friday and Juneteenth. It verifies upcoming dates against LSEG Search
 and stores expired dates as calendar candidates. Use `--product` to select an
-exact stored product name. The default selection is USD products. Reruns
+exact stored product name. By default, the job selects LSEG-linked USD
+products with fewer than two catalog maturities in the requested year. Reruns
 preserve the existing maturity UUIDs.
 
 ## Refresh the instrument catalog
@@ -118,11 +119,14 @@ instrument job after populating `catalog.maturities`.
 ```sh
 uv run data/lseg_jobs/set_up/get_instruments.py
 uv run data/lseg_jobs/set_up/get_instruments.py --max-strikes 100
+uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --year 2027
 uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --maturity-date 2026-12-18
 ```
 
-Use `--product` with an exact stored product name and `--maturity-date` with
-an exact expiry in `YYYY-MM-DD` format. Either filter can be used on its own.
+Use `--product` with an exact stored product name. Use `--year` to select
+standard US monthly expiries in that year, or `--maturity-date` to select an
+exact expiry in `YYYY-MM-DD` format. The job defaults to 2027 when neither
+expiry filter is supplied.
 
 By default the job loads all positive strike levels with a call or put quote
 for each selected maturity. When set, `--max-strikes`
@@ -158,6 +162,31 @@ reference-data job requests `THEO_VALUE` and `IMP_VOLT` using the stored archive
 RIC. For historical chain membership outside the supplied grid, LSEG offers
 Historical Chain Resolution with a Tick History entitlement.
 [LSEG Historical Chain Resolution tutorial](https://developers.lseg.com/en/api-catalog/refinitiv-tick-history/refinitiv-tick-history-rth-rest-api/tutorials/rest-api-tutorials/rest-api-tutorial-15--historical-chain-constituents-search)
+
+## Load option reference data
+
+Apply [the LSEG schema](sql/lseg_option_schema.sql) on PostgreSQL 14 or newer
+before running either entry point. The async job defaults to all USD products
+and the two most recent completed NASDAQ sessions.
+
+```sh
+uv run data/lseg_jobs/get_reference_data_async.py --product AAPL --start-date 2026-12-21 --end-date 2026-12-22
+```
+
+Both scripts use one pipeline. Filter by `--maturity-date` or `--rics` to
+limit the catalog selection. The defaults allow eight concurrent requests,
+four starts per second and three retries for transient errors. Tune these
+with `--max-concurrency`, `--requests-per-second` and `--max-retries`.
+Persistent throttling stops the job after completed work drains.
+`--write-batch-size` (also `--batch-size`) now targets observations per
+flush, defaulting to 10,000. The writer also flushes every five seconds.
+
+The first run fetches the requested range through each contract's expiry,
+including dates loaded before coverage tracking. Subsequent runs skip
+completed intervals recorded in `lseg.ref_data_coverage`, including successful
+empty responses and days without implied volatility. Today's date remains
+open. Rerun to resume partial ingestion. Use `--refresh` to recheck covered
+dates for corrections, including when retrying a failed refresh.
 
 ## Load daily option prices
 

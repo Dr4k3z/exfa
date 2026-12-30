@@ -51,7 +51,7 @@ def read_coverage_rows(
             tables_registry.Products_Table,
             tables_registry.Maturities_Table,
             tables_registry.Instruments_Table,
-            tables_registry.OptionReferenceData_Table,
+            tables_registry.LSEG_OptionReferenceData_Table,
         ),
     )
 
