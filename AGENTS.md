@@ -48,6 +48,8 @@ data providers, and diagnostic calculations are separate concerns.
   between them. Leave exactly one blank line between a docstring and following
   code. Do not use inline or single-line docstrings.
 - Use pytest for tests. Cover numerical behavior, validation, and public contracts.
+  Create unit tests in the `test/unit_test/` folder. Unit tests are not tracked by git,
+  do not ever push them to Github.
 - Ask for permission before writing code or changing existing file contents unless
   the user has already approved those changes. Moving files alone does not require
   content-edit approval.

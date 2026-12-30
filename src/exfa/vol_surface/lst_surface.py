@@ -34,13 +34,19 @@ class LSTVolSurface(VolSurface[LSTParameters]):
     @override
     def _fit(self, vol_grid: VolGrid) -> LSTParameters:
         X, y, _ = compute_regression_sample(vol_grid)
+        parameters, self._x_mean, self._x_scale = self.solve_regression(X, y)
+        return parameters
 
+    @staticmethod
+    def solve_regression(
+        X: NDArray[np.float64], y: NDArray[np.float64]
+    ) -> tuple[LSTParameters, NDArray[np.float64], NDArray[np.float64]]:
         if y.size < 3:
             raise FitFailedWarning("Insufficient volatility observations")
 
         # Standardize the regressors.
         x_mean = X.mean(axis=0)
-        x_scale = X.std(axis=0, ddof=0)
+        x_scale = X.std(axis=0, mean=x_mean[None, :])
 
         if np.any(x_scale == 0):
             raise FitFailedWarning("Regressors have zero variance")
@@ -54,12 +60,11 @@ class LSTVolSurface(VolSurface[LSTParameters]):
                 "Cannot uniquely estimate surface parameters: rank-deficient design matrix"
             )
 
-        self._x_mean = x_mean
-        self._x_scale = x_scale
-
-        return LSTParameters(
+        parameters = LSTParameters(
             vol_level=coefficients[0], skew=coefficients[1], term_structure=coefficients[2]
         )
+
+        return parameters, x_mean, x_scale
 
     @override
     def predict(

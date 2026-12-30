@@ -242,3 +242,20 @@ This report is separate from aggregate covariance/reconstruction diagnostics and
 does not change the model's current complete-panel fitting requirement. The
 reconstruction diagnostics using one fixed loading matrix are not a substitute
 for these historical regression metrics.
+
+## Volatility surface fitting
+
+Fit both models in one pass over the same observations with
+
+```sh
+uv run jobs/fit_volsurface.py --products AAPL MSFT NVDA \
+    --start-date 2022-01-01 --end-date 2023-12-31 \
+    --data-source dolt --price-basis forward --model lst lsct
+```
+
+The default is LST with LSEG spot closes. Forward prices require Dolt and
+produce model IDs ending in `_forward`. Dates are inclusive NASDAQ sessions.
+Each batch reads up to 16 products over 20 sessions and upserts successful
+fits in one transaction. Rerunning the same range replaces matching parameters.
+Missing observations and failed regressions leave existing fits untouched.
+The log reports fitted and requested surface counts per batch.

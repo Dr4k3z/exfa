@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import date as Date
+from itertools import batched
 from typing import Literal
 from uuid import UUID
 
@@ -33,7 +34,9 @@ def fetch_vol_grids(
     if price_basis == "forward":
         maturity_ids = provider.find_maturities(product_id, min_maturity_date=start_date)
         forwards = provider.get_forward_prices(maturity_ids, start_date, end_date, db_schema)
-        for day, expiry, price in forwards.select("date", "maturity_date", "price").iter_rows():
+        for day, expiry, price in forwards.select(
+            "date", "maturity_date", "price"
+        ).iter_rows():
             if price is None or not np.isfinite(price) or price <= 0:
                 continue
             curve = curves.setdefault(day, {})
@@ -61,7 +64,9 @@ def fetch_vol_grids(
                 )
                 if prices.height != 1:
                     raise VolGridError(f"Expected one underlying close, found {prices.height}")
-                grid = VolGrid.from_polars_df(observations, ref_date, np.float64(prices.item()))
+                grid = VolGrid.from_polars_df(
+                    observations, ref_date, np.float64(prices.item())
+                )
         except VolGridError as exc:
             logger.warning(f"Skipping {product_id} on {ref_date}: {exc}")
             continue
@@ -72,17 +77,19 @@ class CLIArgs(Namespace):
     products: list[str]
     start_date: Date | None
     end_date: Date | None
-    model: Literal["lst", "lsct"]
+    model: list[Literal["lst", "lsct"]]
     data_source: Schema
     price_basis: Literal["spot", "forward"]
 
 
 def parse_args() -> CLIArgs:
     parser = ArgumentParser()
-    parser.add_argument("--product", "--products", dest="products", nargs="+", default=["TSLA"])
+    parser.add_argument(
+        "--product", "--products", dest="products", nargs="+", default=["TSLA"]
+    )
     parser.add_argument("--start-date", type=Date.fromisoformat)
     parser.add_argument("--end-date", type=Date.fromisoformat)
-    parser.add_argument("--model", choices=["lst", "lsct"], default="lst")
+    parser.add_argument("--model", choices=["lst", "lsct"], nargs="+", default=["lst"])
     parser.add_argument(
         "--data-source", type=str.lower, choices=list(VOL_FIT_TABLES), default="lseg"
     )
@@ -107,27 +114,95 @@ def resolve_volsurface_model(model: str) -> type[LSTVolSurface | LSCTVolSurface]
         raise ValueError(f"Unknown VolSurface model: {model!r}") from None
 
 
+type FitRow = tuple[Date, str, str, str, float]
+
+
+def compute_fit_rows(
+    provider: PostgresProvider[pl.DataFrame],
+    products: dict[UUID, str],
+    days: Sequence[Date],
+    schema: Schema,
+    price_basis: Literal["spot", "forward"],
+    models: Sequence[type[LSTVolSurface | LSCTVolSurface]],
+) -> Iterator[FitRow]:
+    if price_basis not in ("spot", "forward"):
+        raise ValueError(f"Unknown price basis {price_basis!r}")
+    use_forwards = price_basis == "forward"
+    model_ids = {model: model.resolve_model_id(use_forwards=use_forwards) for model in models}
+    samples = provider.request_vol_surface_samples(
+        list(products), days, schema, use_forwards=use_forwards
+    )
+    for product_id, day, ratios, durations, vols in samples:
+        X = np.column_stack((ratios, np.asarray(durations, dtype=np.float64) / 365.0))
+        y = np.asarray(vols, dtype=np.float64)
+        for model, model_id in model_ids.items():
+            try:
+                parameters, _, _ = model.solve_regression(X, y)
+            except FitFailedWarning as err:
+                logger.debug(f"Skipping {model_id} for {products[product_id]} on {day}: {err}")
+                continue
+            for key, value in parameters._asdict().items():
+                yield day, str(product_id), model_id, key, float(value)
+
+
+def fit_vol_surfaces(
+    provider: PostgresProvider[pl.DataFrame],
+    products: dict[UUID, str],
+    days: Sequence[Date],
+    schema: Schema,
+    price_basis: Literal["spot", "forward"],
+    models: Sequence[type[LSTVolSurface | LSCTVolSurface]],
+) -> None:
+    """
+    Limit memory and transaction size to 320 product-days per batch.
+    """
+
+    for sessions in batched(days, 20, strict=False):
+        for group in batched(products.items(), 16, strict=False):
+            rows = list(
+                compute_fit_rows(provider, dict(group), sessions, schema, price_basis, models)
+            )
+            if rows:
+                provider.insert_dataframe_into_table(
+                    VOL_FIT_TABLES[schema],
+                    pl.DataFrame(
+                        rows,
+                        schema=[
+                            "date",
+                            "product_id",
+                            "model_id",
+                            "parameter_name",
+                            "parameter_value",
+                        ],
+                        orient="row",
+                    ),
+                    conflict_columns=("date", "product_id", "model_id", "parameter_name"),
+                    atomic=True,
+                )
+            fitted = len({row[:3] for row in rows})
+            requested = len(group) * len(sessions) * len(set(models))
+            logger.info(
+                f"{sessions[0]} to {sessions[-1]} ({group[0][1]} to {group[-1][1]}): "
+                f"fitted {fitted}/{requested} surfaces"
+            )
+
+
 if __name__ == "__main__":
     args = parse_args()
     start_date = args.start_date or get_last_trading_day(TradingCalendar.NASDAQ, n_last=3)
     end_date = args.end_date or get_last_trading_day(TradingCalendar.NASDAQ, n_last=2)
-    VolSurfaceModel = resolve_volsurface_model(args.model)
-    volfit_table = VOL_FIT_TABLES[args.data_source]
-
+    models = [resolve_volsurface_model(name) for name in dict.fromkeys(args.model)]
+    if start_date > end_date:
+        raise ValueError("Start date must be on or before end date")
+    days = get_trading_days(start_date, end_date, TradingCalendar.NASDAQ)
     with PostgresProvider(adapter=PolarsAdapter()) as provider:
         product_ids = provider.find_products(args.products)
         products = provider.get_products(product_ids, columns=("product_id", "name"))
-        for row in products.iter_rows(named=True):
-            name = row["name"]
-            product_id = UUID(row["product_id"])
-            vol_surface = VolSurfaceModel(name)
-            for vol_grid in fetch_vol_grids(
-                provider, product_id, start_date, end_date, args.data_source, args.price_basis
-            ):
-                try:
-                    vol_surface.fit(vol_grid)
-                except FitFailedWarning as err:
-                    logger.warning(f"Fitting {name} on {vol_grid.date} failed due to: {err}")
-                    continue
-                vol_surface.insert_fit_result_into_postgres(provider, table=volfit_table)
-                logger.info(f"Fitted {vol_surface.fitted_model_id} for {name} on {vol_grid.date}")
+        fit_vol_surfaces(
+            provider,
+            {UUID(pid): name for pid, name in products.iter_rows()},
+            days,
+            args.data_source,
+            args.price_basis,
+            models,
+        )
