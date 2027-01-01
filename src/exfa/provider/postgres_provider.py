@@ -946,6 +946,32 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         return self.read_query(query, params)
 
     @log_method
+    def get_lseg_ref_data_coverage(
+        self,
+        product_names: str | Sequence[str] | None = None,
+        summary: bool = False,
+    ) -> T:
+        """
+        Return observed date ranges and longest runs per catalog maturity.
+        Weekday runs skip weekends but do not account for exchange holidays.
+        Set summary=True for counts per product, including products without maturities.
+        """
+
+        view = (
+            tables_registry.LSEG_RefDataProductCoverage_View
+            if summary
+            else tables_registry.LSEG_RefDataMaturityCoverage_View
+        )
+        order = sql.SQL("product_name") if summary else sql.SQL("product_name, maturity_date")
+        query = sql.SQL("""
+            SELECT *
+            FROM {}
+            WHERE %(names)s::text[] IS NULL OR product_name = ANY(%(names)s::text[])
+            ORDER BY {}
+        """).format(view.identifier, order)
+        return self.read_query(query, {"names": self.normalize_filter(product_names, str)})
+
+    @log_method
     def get_reference_data(
         self,
         instrument_ids: UUID | Sequence[UUID],

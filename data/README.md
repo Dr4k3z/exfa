@@ -188,6 +188,55 @@ empty responses and days without implied volatility. Today's date remains
 open. Rerun to resume partial ingestion. Use `--refresh` to recheck covered
 dates for corrections, including when retrying a failed refresh.
 
+## Inspect LSEG reference data coverage
+
+Reapply `psql -X -d exfa -v ON_ERROR_STOP=1 -f data/sql/lseg_option_schema.sql`
+to install the coverage views on an existing shared catalog.
+
+```sql
+SELECT product_name, catalog_maturities, stored_maturities, missing_maturities,
+       maturities_without_instruments, maturities_without_rics, maturities_without_ref_data
+FROM lseg.ref_data_product_coverage
+WHERE missing_maturities > 0 OR catalog_maturities = 0
+ORDER BY missing_maturities DESC, product_name;
+
+SELECT maturity_date, min_date, max_date, date_count,
+       longest_consecutive_days, longest_consecutive_weekdays,
+       without_instruments, without_rics, without_ref_data
+FROM lseg.ref_data_maturity_coverage
+WHERE product_name = 'AAPL'
+ORDER BY maturity_date;
+```
+
+```python
+from exfa import PostgresProvider
+
+with PostgresProvider() as provider:
+    products = provider.get_lseg_ref_data_coverage(summary=True)
+    maturities = provider.get_lseg_ref_data_coverage("AAPL")
+    missing = maturities[maturities["date_count"] == 0]
+```
+
+Pass one exact catalog name, a list of names, or omit the filter for all products.
+A maturity is stored if any contract has a row in `lseg.ref_data`. Each date
+counts once across strikes and option sides. Empty maturities have null bounds
+and zero counts. The weekday streak skips weekends and breaks on missing
+weekdays, including exchange holidays. Coverage cannot identify expiries absent
+from the catalog or guarantee that every contract has observations.
+
+Each missing maturity contributes to exactly one count. The detail view exposes
+the corresponding boolean flag without the `maturities_` prefix.
+
+| Summary column | Meaning |
+| --- | --- |
+| `maturities_without_instruments` | No catalog instruments |
+| `maturities_without_rics` | Instruments exist but all LSEG RICs are null or blank |
+| `maturities_without_ref_data` | At least one usable RIC but no observations |
+
+Query `lseg.ref_data_maturity_status` directly for the flags and IDs without
+computing date streaks. A successful empty fetch can still leave a maturity
+without observations.
+
 ## Load daily option prices
 
 ```sh
