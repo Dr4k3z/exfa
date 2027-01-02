@@ -11,7 +11,8 @@ from pytest import CaptureFixture
 
 from exfa.config import TradingCalendar, tables_registry
 from exfa.provider import PolarsAdapter, PostgresProvider
-from exfa.utils.dates import compute_us_monthly_expiry, get_last_trading_day, get_trading_days
+from exfa.provider.lseg.lseg_provider import DEFAULT_MAX_MATURITIES
+from exfa.utils.dates import get_last_trading_day, get_trading_days
 
 MIN_INSTRUMENTS = 10
 REFERENCE_SESSIONS = 5
@@ -81,11 +82,6 @@ def print_coverage(
     sessions = get_trading_days(
         min(earliest_maturity, as_of) - TimeDelta(days=30), as_of, TradingCalendar.NASDAQ
     )
-    monthly_expiries = (
-        {compute_us_monthly_expiry(year, month) for month in range(1, 13)}
-        if year is not None
-        else set()
-    )
     for product, product_rows in groupby(
         rows.iter_rows(named=True), key=lambda row: row["name"]
     ):
@@ -98,22 +94,11 @@ def print_coverage(
             )
             if maturity is not None
         }
-        missing_maturities = (
-            monthly_expiries - maturities.keys()
-            if product_row["underlying_currency"] == "US Dollar"
-            else set()
-        )
         instrument_gaps = 0
         reference_gaps = 0
         usable_instruments = 0
         details = []
-        for maturity in sorted(maturities.keys() | missing_maturities):
-            if maturity in missing_maturities:
-                details.append(
-                    f"  {maturity} | expected US monthly expiry absent from catalog"
-                )
-                continue
-
+        for maturity in sorted(maturities):
             instruments = [
                 row for row in maturities[maturity] if row["instrument_name"] is not None
             ]
@@ -170,13 +155,10 @@ def print_coverage(
 
         if instrument_gaps:
             instrument_status = f"fetch ({instrument_gaps:,} stored maturities flagged)"
-        elif missing_maturities or not maturities:
+        elif not maturities:
             instrument_status = "blocked (discover maturities)"
         else:
             instrument_status = "OK"
-        if missing_maturities:
-            instrument_status += f", {len(missing_maturities):,} expected maturities missing"
-
         if reference_gaps:
             reference_status = (
                 f"fetch ({reference_gaps:,}/{usable_instruments:,} RICs flagged)"
@@ -195,8 +177,9 @@ def print_coverage(
             default=None,
         )
         underlying_status = " | no underlying RIC" if not product_row["underlying_ric"] else ""
+        target = f"/{DEFAULT_MAX_MATURITIES}" if year is not None and year >= as_of.year else ""
         print(
-            f"{product} | {len(maturities):,} maturities "
+            f"{product} | {len(maturities):,}{target} maturities "
             f"({format_date_range(min(maturities, default=None), max(maturities, default=None))}) "
             f"| instruments {instrument_status} | ref_data {reference_status} "
             f"| ref {format_date_range(first_ref, last_ref)}{underlying_status}",
@@ -252,7 +235,7 @@ def main() -> None:
     )
     parser.add_argument("--product", help="Exact catalog product name")
     parser.add_argument(
-        "--year", type=int, help="Filter maturities and check US Dollar monthly expiries"
+        "--year", type=int, help="Filter by year and show the default annual target for listed expiries"
     )
     parser.add_argument("--min-instruments", type=int, default=MIN_INSTRUMENTS)
     detail = parser.add_mutually_exclusive_group()

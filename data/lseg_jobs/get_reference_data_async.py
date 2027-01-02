@@ -87,9 +87,7 @@ def parse_observations(result: HistoricalResult[UUID], stats: Stats) -> Batch:
 
     if invalid:
         stats.invalid += invalid
-        logger.warning(
-            f"{request.ric} had {invalid} invalid observations, leaving interval open"
-        )
+        logger.warning(f"{request.ric} had {invalid} invalid observations, leaving interval open")
     else:
         # Today's daily summary can still change.
         last = min(request.end_date, Date.today() - TimeDelta(days=1))
@@ -104,9 +102,7 @@ async def produce_observations(
     queue: asyncio.Queue[Batch | None],
     stats: Stats,
 ) -> Exception | None:
-    results = provider.iter_historical_payloads_async(
-        iter_requests(windows), RefData.lseg_fields()
-    )
+    results = provider.iter_historical_payloads_async(iter_requests(windows), RefData.lseg_fields())
     try:
         async with aclosing(results):
             async for result in results:
@@ -120,9 +116,7 @@ async def produce_observations(
 
 
 def write_batch(postgres: PostgresProvider, batch: Batch) -> InsertResult:
-    return postgres.save_reference_batch(
-        ref_data_to_dataframe(batch.observations), batch.completed
-    )
+    return postgres.save_reference_batch(ref_data_to_dataframe(batch.observations), batch.completed)
 
 
 async def persist_observations(
@@ -141,9 +135,7 @@ async def persist_observations(
             pending = Batch()
             deadline = loop.time() + 5
             finished = False
-            while (
-                len(pending.observations) < batch_size and len(pending.completed) < batch_size
-            ):
+            while len(pending.observations) < batch_size and len(pending.completed) < batch_size:
                 try:
                     async with asyncio.timeout_at(deadline):
                         item = await queue.get()

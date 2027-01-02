@@ -95,6 +95,32 @@ for `AAPL.O` or `.SPX` for the index. It refreshes the venue, asset category, an
 currency reported by LSEG. Repeated runs match the full RIC to preserve existing product UUIDs and
 retain stored metadata when a field is missing from a fresh response.
 
+## Load equity prices
+
+Apply the [equity schema](sql/lseg_equity_schema.sql) and populate the product
+catalog before running the price job.
+
+```sh
+uv run data/lseg_jobs/get_equity_prices.py --batch-size 25
+uv run data/lseg_jobs/get_equity_prices.py --products BRO ASML --start-date 2026-12-28 --end-date 2026-12-30
+```
+
+By default the job requests the last two completed Nasdaq trading days for
+catalog products with an underlying RIC. Both dates are inclusive. It requests
+one extra day at the start to capture the first session and discards prices
+outside the requested interval.
+
+Each batch of 25 products commits independently to `lseg.equity_prices` on
+`(date, product_id)`. Within a batch, the job fetches each RIC separately
+with up to 8 concurrent requests, 4 request starts per second and 3 retries
+for transient errors. Tune these limits with `--max-concurrency`,
+`--requests-per-second` and `--max-retries`.
+
+Failed requests leave other products eligible for the same write. Failed
+writes are logged with their RICs and later batches continue. Inspect the
+final counts for incomplete runs. Rerunning the same date range updates
+existing prices and fills gaps without duplicate rows.
+
 ## Refresh the maturity catalog
 
 After applying the option schema and populating `catalog.products`, run:
@@ -102,14 +128,40 @@ After applying the option schema and populating `catalog.products`, run:
 ```sh
 uv run data/lseg_jobs/set_up/get_maturities.py --year 2027
 uv run data/lseg_jobs/set_up/get_maturities.py --product AAPL --year 2027
+uv run data/lseg_jobs/set_up/get_maturities.py --product BRO --year 2027 --max-maturities 20 --lookback-days 30
 ```
 
-The job generates 12 standard US monthly expiry dates per year, accounting
-for Good Friday and Juneteenth. It verifies upcoming dates against LSEG Search
-and stores expired dates as calendar candidates. Use `--product` to select an
-exact stored product name. By default, the job selects LSEG-linked USD
-products with fewer than two catalog maturities in the requested year. Reruns
-preserve the existing maturity UUIDs.
+The job targets **15 catalog dates per product per year** across all products
+with an underlying RIC, including European listings. The year defaults to
+the current year. Use `--product` to restrict the run to one exact catalog name.
+Existing dates count toward the target and keep their UUIDs. Reruns fill open
+slots without replacing earlier selections. Products at or above target are skipped.
+
+For current and future years, the job searches all listed expiries from today
+onward in the requested year, including weekly and non-Friday dates. If all
+new dates fit, it keeps them all and skips pricing requests. Otherwise it ranks
+the candidates using the previous 14 complete calendar days by default.
+
+1. Sum traded volume across days and distinct option RICs for each expiry.
+2. Break ties by summing each RIC's latest reported open interest in the window.
+3. Prefer earlier dates on ties. Dates with neither measure come last.
+
+The job may finish below target if fewer dates are listed. Rerun as exchanges
+list additional expiries. Historical pricing requests cover every candidate
+RIC when ranking is needed, which can be expensive for large chains.
+
+The job logs each product before discovery and reports inserted and rejected
+rows after the write. It splits oversized Search results into smaller windows.
+When a pricing request fails (including permission error `70112`), the job
+excludes that expiry from ranking and continues with the remaining dates.
+An expiry with a successful but empty response still ranks last. Each product
+commits independently. Rejected rows leave valid inserts intact. The final
+summary counts product failures separately from per-expiry pricing errors,
+which appear in the individual product logs.
+
+For a fully past year, LSEG Search cannot supply expired listings. The job
+retains the unverified US monthly calendar fallback for USD products only.
+These dates have no liquidity ranking. It skips other currencies for past years.
 
 ## Refresh the instrument catalog
 
@@ -124,13 +176,15 @@ uv run data/lseg_jobs/set_up/get_instruments.py --product AAPL --maturity-date 2
 ```
 
 Use `--product` with an exact stored product name. Use `--year` to select
-standard US monthly expiries in that year, or `--maturity-date` to select an
-exact expiry in `YYYY-MM-DD` format. The job defaults to 2027 when neither
+all catalog expiries in that year, or `--maturity-date` to select an
+exact expiry in `YYYY-MM-DD` format. The job defaults to the current year when neither
 expiry filter is supplied.
 
-By default the job loads all positive strike levels with a call or put quote
-for each selected maturity. When set, `--max-strikes`
-takes the lowest distinct strike levels per maturity and includes both sides wherever quoted. The job
+The job selects maturities with no instruments or at least one null or blank
+option RIC. It skips fully mapped maturities and preserves mapped contracts
+on partial reruns. For listed options it searches all positive strikes.
+When set, `--max-strikes` limits new mappings to the lowest distinct eligible
+strike levels per maturity and includes both sides wherever quoted. The job
 stores validated instruments in `catalog.instruments`. The `instrument_name` column holds
 the computed contract name, such as `AAPL 2026-12-18 250 C`. The job
 also stores the exercise type (`A` or `E`), currency when available, and the
@@ -145,8 +199,19 @@ The job skips quotes for which LSEG cannot supply a supported exercise type.
 LSEG Search drops expired options. For standard US equity and ETF contracts,
 the instrument job can build archived OPRA RIC candidates and check them against
 daily data from LSEG Historical Pricing. It stores contracts that return
-observations in the three weeks leading up to expiry. The strike range is
-inclusive and bounds the search. Use the actual OPRA root for the product.
+observations in the three weeks leading up to expiry. Use the actual OPRA
+root for the product. Without a strike range, the job tries only the missing
+strike and call/put combinations already cataloged for each expiry.
+Unconfirmed contracts remain eligible for a later run.
+
+```sh
+uv run data/lseg_jobs/set_up/get_instruments.py --product BRO --year 2025 --opra-root BRO
+uv run data/lseg_jobs/set_up/get_instruments.py --product BRO --year 2026 --opra-root BRO
+```
+
+For an empty maturity or to search beyond existing strikes on a partial
+maturity, supply an inclusive `--strike-range FIRST LAST STEP`. This replaces
+the catalog candidates with both sides of the grid, skipping mapped contracts.
 [LSEG archived options guide](https://developers.lseg.com/en/article-catalog/article/finding-expired-options-and-backtesting-a-short-iron-condor-stra)
 
 ```sh

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from datetime import timedelta as TimeDelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from itertools import batched
+from math import isfinite
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Self, cast, overload
 
@@ -56,6 +58,9 @@ class PriceField(StrEnum):
     VOLUME = "ACVOL_UNS"
     TURNOVER = "TRNOVR_UNS"
 
+
+DEFAULT_MAX_MATURITIES = 15
+DEFAULT_LOOKBACK_DAYS = 14
 
 UNDERLYING_QUOTE_FIELDS = {
     "ExchangeName": "market_venue",
@@ -561,6 +566,11 @@ class LsegDataProvider[T = pd.DataFrame]:
                     contracts.extend(hits)
                     continue
 
+                if lower == first_expiry and upper == last_expiry:
+                    logger.info(
+                        f"{underlying} | {total:,} option quotes exceed the {window_limit:,} "
+                        "Search limit, fetching smaller windows"
+                    )
                 # Bisect on an observed expiry when Search's result window fills.
                 if upper == lower or lower == Date.max:
                     contracts.extend(
@@ -627,6 +637,131 @@ class LsegDataProvider[T = pd.DataFrame]:
                 )
             contracts.extend(boundary_hits)
             lower = boundary
+
+    def select_liquid_expiries(
+        self,
+        underlying: str,
+        first_expiry: Date,
+        last_expiry: Date,
+        *,
+        today: Date,
+        limit: int = DEFAULT_MAX_MATURITIES,
+        excluded: Iterable[Date] = (),
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    ) -> list[Date]:
+        """
+        Select listed dates by total recent volume, then latest open interest.
+        Avoid pricing calls when every eligible expiry fits in the selection.
+        """
+
+        if limit < 1 or lookback_days < 1:
+            raise ValueError("Limit and lookback days must be positive.")
+        if last_expiry < first_expiry:
+            raise ValueError("Last expiry must be on or after first expiry.")
+        if last_expiry < today:
+            return []
+
+        underlying = underlying.strip()
+        if not underlying:
+            raise ValueError("An underlying RIC is required.")
+        first_expiry = max(first_expiry, today)
+        hits = self.request_option_contracts(
+            underlying, first_expiry, last_expiry, exact_rics=True
+        )[underlying]
+        ignored = set(excluded)
+        expiries: dict[str, Date] = {}
+        for hit in hits:
+            ric = hit.get("RIC")
+            expiry = parse_date(hit.get("ExpiryDate"))
+            if not isinstance(ric, str) or not ric.strip() or expiry is None:
+                raise LsegSchemaError(f"Missing option RIC or expiry for {underlying}")
+            day = expiry.date()
+            if day in ignored or not first_expiry <= day <= last_expiry:
+                continue
+            if expiries.setdefault(ric.strip(), day) != day:
+                raise LsegSchemaError(f"Conflicting expiry dates for {ric}")
+
+        dates = set(expiries.values())
+        if len(dates) <= limit:
+            return sorted(dates)
+
+        start = today - TimeDelta(days=lookback_days)
+        end = today - TimeDelta(days=1)
+        logger.info(
+            f"{underlying} | ranking {len(dates)} expiries across {len(expiries):,} RICs "
+            f"for {limit} slots ({start} to {end})"
+        )
+        return self.rank_expiries_by_activity(expiries, start, end, underlying=underlying)[:limit]
+
+    def rank_expiries_by_activity(
+        self, expiries: Mapping[str, Date], start: Date, end: Date, *, underlying: str = ""
+    ) -> list[Date]:
+        """
+        Keep pricing requests separate by expiry so a failed batch cannot taint other dates.
+        """
+
+        if end < start:
+            raise ValueError("Activity end date must be on or after the start date.")
+        by_date: dict[Date, list[str]] = {}
+        for ric, day in expiries.items():
+            by_date.setdefault(day, []).append(ric)
+
+        scores: dict[Date, tuple[float, float]] = {}
+        unobserved: list[Date] = []
+        failed = 0
+        for day, contracts in by_date.items():
+            try:
+                score = self.compute_expiry_activity(contracts, start, end)
+            except (LDError, httpx.HTTPError, TimeoutError, ValueError) as error:
+                failed += 1
+                logger.error(
+                    f"{underlying} | {day} | skipping expiry after pricing failed "
+                    f"({len(contracts)} RICs, e.g. {contracts[0]}) | {error}"
+                )
+                continue
+            except Exception:  # noqa: BLE001 - isolate unexpected SDK failures by expiry
+                failed += 1
+                logger.exception(f"{underlying} | {day} | unexpected pricing failure, skipping expiry")
+                continue
+            if score is None:
+                unobserved.append(day)
+            else:
+                scores[day] = score
+
+        if failed or unobserved:
+            logger.warning(
+                f"{underlying} | {len(scores)} ranked, {failed} failed and excluded, "
+                f"{len(unobserved)} without activity data ranked last"
+            )
+
+        def rank_expiry(day: Date) -> tuple[float, float, Date]:
+            volume, interest = scores[day]
+            return -volume, -interest, day
+
+        return sorted(scores, key=rank_expiry) + sorted(unobserved)
+
+    def compute_expiry_activity(
+        self, contracts: Sequence[str], start: Date, end: Date
+    ) -> tuple[float, float] | None:
+        """
+        Aggregate a single expiry only after all of its pricing batches succeed.
+        """
+
+        volume = interest = 0.0
+        observed = False
+        for batch in batched(contracts, 20, strict=False):
+            payloads = self.request_historical_payloads(
+                batch, start, end, ("ACVOL_UNS", "OPINT_1")
+            )
+            for payload in payloads:
+                if payload.ric not in batch:
+                    raise LsegSchemaError(f"Unexpected option history for {payload.ric}")
+                traded, outstanding = compute_option_activity(payload, start, end)
+                if traded is not None or outstanding is not None:
+                    observed = True
+                    volume += traded or 0
+                    interest += outstanding or 0
+        return (volume, interest) if observed else None
 
     def discover_maturity_dates(
         self, underlyings: str | Sequence[str], first_expiry: Date, max_maturities: int
@@ -714,13 +849,21 @@ class LsegDataProvider[T = pd.DataFrame]:
         if strike_filter is not None:
             filters += f" and {strike_filter}"
 
-        (payload,) = self.request_search_payloads(
-            view=search.Views.EQUITY_DERIVATIVE_QUOTES,
-            filter=filters,
-            order_by=order_by,
-            select=fields,
-            top=top,
-        )
+        # The caller splits capped windows. Keep all other SDK warnings visible.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Search result for .* not full\.\nResult is maxed at 10000 ",
+                category=UserWarning,
+                module=r"lseg\.data\.content\.search\._data_provider$",
+            )
+            (payload,) = self.request_search_payloads(
+                view=search.Views.EQUITY_DERIVATIVE_QUOTES,
+                filter=filters,
+                order_by=order_by,
+                select=fields,
+                top=top,
+            )
         if len(payload.hits) != min(payload.total, top):
             raise LsegSchemaError(f"Incomplete option search response for {underlying}")
         return payload.total, payload.hits
@@ -733,6 +876,33 @@ class LsegDataProvider[T = pd.DataFrame]:
             for payload in payloads
             for record in payload.iter_records()
         ]
+
+
+def compute_option_activity(
+    payload: HistoricalPayload, start: Date, end: Date
+) -> tuple[float | None, float | None]:
+    """
+    Sum daily volume and take the latest valid open interest for one contract.
+    """
+
+    volumes: dict[Date, float] = {}
+    interests: dict[Date, float] = {}
+    for row in payload.iter_records():
+        timestamp = parse_date(row.get("DATE"))
+        if timestamp is None or not start <= timestamp.date() <= end:
+            continue
+        for field, values in (("ACVOL_UNS", volumes), ("OPINT_1", interests)):
+            raw = row.get(field)
+            if isinstance(raw, (int, float, str)):
+                try:
+                    value = float(raw)
+                except ValueError:
+                    continue
+                if isfinite(value) and value >= 0:
+                    values[timestamp.date()] = value
+    volume = sum(volumes.values()) if volumes else None
+    interest = interests[max(interests)] if interests else None
+    return volume, interest
 
 
 def parse_exercise_type(value: object) -> ExerciseType | None:

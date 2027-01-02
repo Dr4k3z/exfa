@@ -2,89 +2,104 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
+from contextlib import nullcontext
 from datetime import date as Date
-from itertools import batched
-from math import ceil
-from typing import cast
 
 import polars as pl
+from lseg.data.errors import LDError
 
 from exfa import LsegDataProvider, PolarsAdapter, PostgresProvider
 from exfa.config import tables_registry
 from exfa.data_model import Maturity, Product
+from exfa.provider.lseg.lseg_provider import DEFAULT_LOOKBACK_DAYS, DEFAULT_MAX_MATURITIES
+from exfa.provider.postgres_provider import InsertResult
 from exfa.utils import logger
 from exfa.utils.dates import compute_us_monthly_expiry, compute_year_bounds
 
 
-def load_maturities(products: Sequence[Product], year: int, today: Date) -> list[Maturity]:
+def find_maturity_gaps(
+    postgres: PostgresProvider[pl.DataFrame],
+    year: int,
+    max_maturities: int,
+    product_name: str | None = None,
+) -> dict[Product, set[Date]]:
     """
-    Resolve the monthly option expiries of one year for products with stored RICs.
-
-    Upcoming expiries are kept only if LSEG lists them. Search no longer returns
-    expired options, so past expiries come from the calendar, unverified.
+    Return LSEG-linked products below target and the dates already stored for the year.
     """
 
-    products_by_ric: dict[str, Product] = {}
-    for product in products:
-        if product.underlying_ric is None:
-            logger.warning(f"Skipping product {product.name!r} without an underlying RIC")
-            continue
-        products_by_ric[product.underlying_ric] = product
-    if not products_by_ric:
+    first, last = compute_year_bounds(year)
+    rows = postgres.read_query(
+        """
+        SELECT p.*, m.maturity_date
+        FROM {} AS p
+        LEFT JOIN {} AS m ON m.product_id = p.product_id
+            AND m.maturity_date BETWEEN %(first)s AND %(last)s
+        WHERE NULLIF(BTRIM(p.underlying_ric), '') IS NOT NULL
+          AND (%(name)s::text IS NULL OR p.name = %(name)s)
+        ORDER BY p.name, m.maturity_date
+        """,
+        {"first": first, "last": last, "name": product_name},
+        tables=(tables_registry.Products_Table, tables_registry.Maturities_Table),
+    )
+    gaps: dict[Product, set[Date]] = {}
+    for group in rows.partition_by("product_id"):
+        dates = set(group["maturity_date"].drop_nulls().to_list())
+        if len(dates) < max_maturities:
+            product = Product.from_db_row(group.drop("maturity_date").row(0, named=True))
+            gaps[product] = dates
+    return gaps
+
+
+def load_maturities(
+    provider: LsegDataProvider | None,
+    product: Product,
+    year: int,
+    today: Date,
+    existing: set[Date],
+    *,
+    max_maturities: int = DEFAULT_MAX_MATURITIES,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+) -> list[Maturity]:
+    """
+    Fill remaining annual slots with listed dates or past US calendar candidates.
+    """
+
+    remaining = max_maturities - len(existing)
+    if remaining <= 0 or product.underlying_ric is None:
         return []
 
-    expiries = [compute_us_monthly_expiry(year, month) for month in range(1, 13)]
-    if expiries[-1] < today:
-        logger.info(f"Generated {len(expiries)} calendar expiries for {year} per product")
-        return [
-            Maturity(product=product, maturity_date=expiry)
-            for product in products_by_ric.values()
-            for expiry in expiries
-        ]
-
-    with LsegDataProvider() as provider:
-        listed = provider.discover_maturity_dates(list(products_by_ric), today, 1)
-        optionable = [ric for ric, dates in listed.items() if dates]
-        found: dict[str, list[Date]] = {ric: [] for ric in optionable}
-
-        for expiry in expiries:
-            if expiry < today:
-                for ric in optionable:
-                    found[ric].append(expiry)
-                continue
-            # The first listed expiry on or after this date must be the date itself
-            for ric, dates in provider.discover_maturity_dates(optionable, expiry, 1).items():
-                if dates == [expiry]:
-                    found[ric].append(expiry)
-                else:
-                    logger.warning(f"{ric}: no listed monthly expiry on {expiry}")
-
-    without_options = [ric for ric in products_by_ric if ric not in found]
-    if without_options:
-        logger.warning(
-            f"LSEG lists no options for {len(without_options):,} products "
-            f"(first five RICs: {without_options[:5]})"
+    if year < today.year:
+        if product.underlying_currency != "US Dollar":
+            logger.warning(f"{product}: no archived calendar for {year}")
+            return []
+        monthly = [compute_us_monthly_expiry(year, month) for month in range(1, 13)]
+        dates = [day for day in monthly if day not in existing][:remaining]
+        logger.info(f"{product}: {len(dates)} unverified US calendar candidates for {year}")
+    else:
+        if provider is None:
+            raise ValueError("A live LSEG provider is required for listed expiries")
+        first, last = compute_year_bounds(year)
+        dates = provider.select_liquid_expiries(
+            product.underlying_ric,
+            first,
+            last,
+            today=today,
+            limit=remaining,
+            excluded=existing,
+            lookback_days=lookback_days,
         )
-    past = sum(expiry < today for expiry in expiries)
-    if past and optionable:
-        logger.warning(f"{past} expiries in {year} are past and were not verified with LSEG")
-
-    return [
-        Maturity(product=products_by_ric[ric], maturity_date=maturity_date)
-        for ric, dates in found.items()
-        for maturity_date in dates
-    ]
+    return [Maturity(product=product, maturity_date=day) for day in dates]
 
 
 def save_maturities(
     postgres: PostgresProvider[pl.DataFrame], maturities: Sequence[Maturity]
-) -> int:
+) -> InsertResult:
     """
     Insert new product and expiry pairs while preserving existing maturity IDs.
     """
 
     if not maturities:
-        return 0
+        return InsertResult(0, [])
 
     table = tables_registry.Maturities_Table
     rows = pl.DataFrame(
@@ -95,109 +110,99 @@ def save_maturities(
         schema={"maturity_id": pl.String, "product_id": pl.String, "maturity_date": pl.Date},
         orient="row",
     )
-    with postgres.connection.transaction():
-        result = postgres.insert_dataframe_into_table(
-            table,
-            rows,
-            drop_unknown_columns=False,
-            conflict_columns=("product_id", "maturity_date"),
-            immutable_columns="maturity_id",
+    # The provider isolates rejected rows with savepoints and commits accepted rows.
+    result = postgres.insert_dataframe_into_table(
+        table,
+        rows,
+        drop_unknown_columns=False,
+        conflict_columns=("product_id", "maturity_date"),
+        immutable_columns="maturity_id",
+    )
+    for rejection in result.rejected_rows:
+        maturity = maturities[rejection.position]
+        logger.error(
+            f"{maturity.product} | {maturity.maturity_date} | insert rejected | {rejection.reason}"
         )
-        if result.rejected_rows:
-            raise ValueError(
-                f"{table.qualified_name}: {len(result.rejected_rows):,} rejected rows "
-                f"(first five: {result.rejected_rows[:5]})"
-            )
-    return result.inserted
+    return result
 
 
 def parse_args() -> Namespace:
-    parser = ArgumentParser(description="Load LSEG option maturity dates into PostgreSQL.")
-    parser.add_argument("--products", "--product", help="Exact product name in PostgreSQL")
+    parser = ArgumentParser(description="Fill annual option maturity gaps from LSEG.")
+    parser.add_argument("--product", "--products", help="Exact product name in PostgreSQL")
+    parser.add_argument("--year", type=int, default=Date.today().year)
     parser.add_argument(
-        "--year", type=int, default=2027, help="Year of the monthly expiries, e.g. 2027"
+        "--max-maturities",
+        type=int,
+        default=DEFAULT_MAX_MATURITIES,
+        help="Target per product including existing dates (default: 15)",
+    )
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=DEFAULT_LOOKBACK_DAYS,
+        help="Complete calendar days of trading activity to compare (default: 14)",
     )
     args = parser.parse_args()
     if not 1 <= args.year <= 9999:
         parser.error("--year must be between 1 and 9999.")
+    if args.max_maturities < 1 or args.lookback_days < 1:
+        parser.error("--max-maturities and --lookback-days must be positive.")
     return args
-
-
-def str_column(frame: pl.DataFrame, name: str) -> list[str]:
-    column = frame.get_column(name)
-    if column.dtype != pl.String:
-        raise TypeError(f"{name}: expected `str`, got {column.dtype}")
-    return cast(list[str], column.drop_nulls().to_list())
-
-
-def find_products_needing_maturities(
-    provider: PostgresProvider[pl.DataFrame], *, year: int | None = None
-) -> list[str]:
-    """
-    Find LSEG-linked USD products with fewer than two maturities in the selected year.
-    """
-
-    first, last = compute_year_bounds(year) if year is not None else (None, None)
-    frame = provider.read_query(
-        """
-        SELECT p.name
-        FROM {} AS p
-        LEFT JOIN {} AS m ON m.product_id = p.product_id
-            AND (
-                %(first)s::date IS NULL
-                OR m.maturity_date BETWEEN %(first)s AND %(last)s
-            )
-        WHERE p.underlying_currency = 'US Dollar'
-          AND p.underlying_ric IS NOT NULL
-        GROUP BY p.product_id, p.name
-        HAVING COUNT(m.maturity_id) < 2
-        ORDER BY COUNT(m.maturity_id), p.name
-        """,
-        {"first": first, "last": last},
-        tables=(tables_registry.Products_Table, tables_registry.Maturities_Table),
-    )
-    return str_column(frame, "name")
 
 
 def main() -> None:
     args = parse_args()
-
+    today = Date.today()
     with PostgresProvider(adapter=PolarsAdapter()) as postgres:
-        product_names = (
-            args.products
-            if args.products is not None
-            else find_products_needing_maturities(postgres, year=args.year)
-        )
-        product_ids = postgres.find_products(product_names)
-        if product_ids == []:
-            if args.products is None:
-                logger.info(f"No eligible USD catalog products need maturities for {args.year}")
-            else:
-                logger.warning(f"No stored product named {args.products!r}")
+        gaps = find_maturity_gaps(postgres, args.year, args.max_maturities, args.product)
+        if not gaps:
+            logger.info(f"No matching LSEG products below target for {args.year}")
             return
 
-        products = [
-            Product.from_db_row(row)
-            for row in postgres.get_products(product_ids).iter_rows(named=True)
-        ]
+        session = LsegDataProvider() if args.year >= today.year else nullcontext()
+        inserted = rejected = failed = unchanged = 0
+        with session as provider:
+            for index, (product, existing) in enumerate(gaps.items(), start=1):
+                label = (
+                    f"[{index}/{len(gaps)}] {product} ({product.underlying_ric}) {args.year}"
+                )
+                logger.info(
+                    f"{label} | starting with {len(existing)}/{args.max_maturities} dates"
+                )
+                try:
+                    maturities = load_maturities(
+                        provider,
+                        product,
+                        args.year,
+                        today,
+                        existing,
+                        max_maturities=args.max_maturities,
+                        lookback_days=args.lookback_days,
+                    )
+                    result = save_maturities(postgres, maturities)
+                except (LDError, ValueError, TimeoutError) as error:
+                    failed += 1
+                    logger.error(
+                        f"{label} | skipping product | {type(error).__name__}: {error}"
+                    )
+                    continue
+                except Exception:  # noqa: BLE001 - isolate independent catalog work
+                    failed += 1
+                    logger.exception(f"{label} | unexpected failure, skipping product")
+                    continue
 
-        batch_size = 10
-        n_batches = ceil(len(products) / batch_size)
+                inserted += result.inserted
+                rejected += len(result.rejected_rows)
+                unchanged += result.inserted == 0
+                logger.info(
+                    f"{label} | {result.inserted} inserted, {len(result.rejected_rows)} rejected, "
+                    f"{len(existing) + result.inserted}/{args.max_maturities} dates"
+                )
 
-        for idx, batch in enumerate(batched(products, batch_size, strict=False), start=1):
-            logger.info(
-                f"[{idx}/{n_batches}] Fetching maturities for "
-                f"{', '.join(product.name for product in batch)}"
-            )
-
-            maturities = load_maturities(batch, args.year, Date.today())
-            saved = save_maturities(postgres, maturities)
-
-            logger.info(
-                f"Inserted {saved:,} new maturities in "
-                f"{tables_registry.Maturities_Table.qualified_name} "
-                f"from {len(maturities):,} discovered maturities"
-            )
+        logger.info(
+            f"{args.year} | {len(gaps)} products processed, {failed} products skipped on error, "
+            f"{unchanged} unchanged | {inserted} maturities inserted, {rejected} rejected"
+        )
 
 
 if __name__ == "__main__":
