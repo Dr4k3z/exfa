@@ -38,6 +38,7 @@ from exfa.data_model import (
     RefData,
 )
 from exfa.utils import log_method, logger
+from exfa.utils.dates import compute_year_bounds
 
 from .adapters import Adapter, PandasAdapter
 
@@ -265,11 +266,13 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         immutable_columns: str | Sequence[str] = (),
         *,
         atomic: bool = False,
+        use_copy: bool = False,
     ) -> InsertResult:
         """
         Write dataframe rows and report rejected rows by zero-based position.
         Immutable columns are inserted once and excluded from conflict updates.
         Atomic writes execute as a batch and roll back if any row fails.
+        For bulk writes, stage the selected columns with COPY before merging.
         """
 
         inserted = 0
@@ -314,6 +317,23 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 query = sql.SQL("INSERT INTO {} DEFAULT VALUES").format(target)
                 rows = repeat((), len(df))
 
+            stage = tables_registry.BulkUpsertStage_Table.identifier
+            if use_copy:
+                if not columns or not atomic:
+                    raise ValueError("COPY requires an atomic write with selected columns")
+                projection = sql.SQL(", ").join(map(sql.Identifier, columns))
+                cur.execute(
+                    sql.SQL(
+                        "CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA"
+                    ).format(stage, projection, table.identifier)
+                )
+                with cur.copy(sql.SQL("COPY {} FROM STDIN").format(stage)) as copy:
+                    for row in rows:
+                        copy.write_row(row)
+                query = sql.SQL("INSERT INTO {} ({}) SELECT * FROM {}").format(
+                    target, projection, stage
+                )
+
             if keys:
                 query += sql.SQL(" ON CONFLICT ({})").format(
                     sql.SQL(", ").join(map(sql.Identifier, keys))
@@ -334,6 +354,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 else:
                     query += sql.SQL(" DO NOTHING")
 
+            if use_copy:
+                cur.execute(query)
+                count = cur.rowcount
+                cur.execute(sql.SQL("DROP TABLE {}").format(stage))
+                return InsertResult(count, [])
             if atomic:
                 cur.executemany(query, rows)
                 return InsertResult(cur.rowcount, [])
@@ -349,6 +374,124 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                     inserted += cur.rowcount
 
         return InsertResult(inserted, rejected)
+
+    def bulk_upsert_dataframe(
+        self,
+        table: PostgresTable,
+        df: pl.DataFrame,
+        conflict_columns: Sequence[str],
+        *,
+        preserve_null_columns: Sequence[str] = (),
+        immutable_columns: Sequence[str] = (),
+    ) -> InsertResult:
+        """
+        Merge a frame atomically, isolating bad rows only after a failed batch.
+        """
+
+        def write(batch: pl.DataFrame, atomic: bool) -> InsertResult:
+            return self.insert_dataframe_into_table(
+                table,
+                batch,
+                drop_unknown_columns=False,
+                conflict_columns=conflict_columns,
+                preserve_null_columns=preserve_null_columns,
+                immutable_columns=immutable_columns,
+                atomic=atomic,
+                use_copy=atomic and batch.height >= 1000,
+            )
+
+        with self.connection.transaction():
+            try:
+                return write(df, True)
+            except (
+                psycopg.DataError,
+                psycopg.IntegrityError,
+                psycopg.errors.CardinalityViolation,
+            ):
+                # The nested transaction has rolled back, including any staging table.
+                return write(df, False)
+
+    def find_reference_windows(
+        self,
+        start_date: Date,
+        end_date: Date,
+        *,
+        product: str | None = None,
+        maturity_date: Date | None = None,
+        rics: str | Sequence[str] | None = None,
+        refresh: bool = False,
+    ) -> list[tuple[UUID, str, Date, Date]]:
+        """
+        Find inclusive gaps in successfully fetched history, capped at expiry.
+        """
+
+        if end_date < start_date:
+            raise ValueError("End date must be on or after start date")
+
+        query = sql.SQL("""
+            SELECT i.instrument_id, i.lseg_ric, lower(gap), upper(gap) - 1
+            FROM {} p JOIN {} m USING (product_id) JOIN {} i USING (maturity_id)
+            LEFT JOIN {} c USING (instrument_id, lseg_ric)
+            CROSS JOIN LATERAL unnest(
+                datemultirange(daterange(%(start)s,
+                    greatest(%(start)s, least(%(end)s, m.maturity_date)), '[]'))
+                - CASE WHEN %(refresh)s THEN datemultirange()
+                       ELSE coalesce(c.periods, datemultirange()) END
+            ) AS windows(gap)
+            WHERE m.maturity_date >= %(start)s
+              AND (%(maturity)s::date IS NULL OR m.maturity_date = %(maturity)s)
+              AND CASE WHEN %(product)s::text IS NULL THEN p.underlying_currency = 'US Dollar'
+                       ELSE p.name = %(product)s END
+              AND nullif(btrim(i.lseg_ric), '') IS NOT NULL
+              AND (%(rics)s::text[] IS NULL OR i.lseg_ric = ANY(%(rics)s))
+            ORDER BY p.name, m.maturity_date, i.instrument_id, lower(gap)
+        """).format(
+            tables_registry.Products_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
+            tables_registry.Instruments_Table.identifier,
+            tables_registry.OptionCoverage_Table.identifier,
+        )
+        with self.connection.transaction(), self.connection.cursor() as cursor:
+            cursor.execute(
+                query,
+                {
+                    "start": start_date,
+                    "end": end_date,
+                    "refresh": refresh,
+                    "product": product,
+                    "maturity": maturity_date,
+                    "rics": self.normalize_filter(rics, str),
+                },
+            )
+            return [(key, ric, first, last) for key, ric, first, last in cursor]
+
+    def save_reference_batch(
+        self, frame: pl.DataFrame, windows: Sequence[tuple[UUID, str, Date, Date]]
+    ) -> InsertResult:
+        """
+        Commit observations and completed intervals together, leaving rejected windows retryable.
+        """
+
+        query = sql.SQL("""
+            INSERT INTO {} AS existing (instrument_id, lseg_ric, periods)
+            VALUES (%s, %s, datemultirange(daterange(%s, %s, '[]')))
+            ON CONFLICT (instrument_id, lseg_ric) DO UPDATE
+            SET periods = existing.periods + EXCLUDED.periods
+        """).format(tables_registry.OptionCoverage_Table.identifier)
+        with self.connection.transaction(), self.connection.cursor() as cursor:
+            result = (
+                self.bulk_upsert_dataframe(
+                    tables_registry.LSEG_OptionReferenceData_Table,
+                    frame,
+                    ("instrument_id", "date"),
+                    preserve_null_columns=frame.columns,
+                )
+                if frame.height
+                else InsertResult(0, [])
+            )
+            rejected = {frame["instrument_id"][row.position] for row in result.rejected_rows}
+            cursor.executemany(query, (w for w in windows if str(w[0]) not in rejected))
+            return result
 
     def read_query(
         self,
@@ -658,9 +801,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         self,
         maturity_ids: UUID | Sequence[UUID] | None = None,
         columns: Sequence[str] | None = None,
+        *,
+        year: int | None = None,
     ) -> T:
         """
-        Read maturities, optionally restricted to the given maturity IDs.
+        Read maturities by ID and calendar year.
         """
 
         query = sql.SQL("""
@@ -668,15 +813,23 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 {}
             FROM {}
             WHERE (%(ids)s::uuid[] IS NULL OR maturity_id = ANY(%(ids)s::uuid[]))
+              AND (
+                  %(first)s::date IS NULL
+                  OR maturity_date BETWEEN %(first)s AND %(last)s
+              )
             ORDER BY product_id, maturity_date
         """).format(
             self.build_projection(Maturity, columns),
             tables_registry.Maturities_Table.identifier,
         )
 
-        return self.read_query(
-            query, {"ids": PostgresProvider.normalize_filter(maturity_ids, UUID)}
-        )
+        first, last = compute_year_bounds(year) if year is not None else (None, None)
+        params = {
+            "ids": PostgresProvider.normalize_filter(maturity_ids, UUID),
+            "first": first,
+            "last": last,
+        }
+        return self.read_query(query, params)
 
     @log_method
     def find_instruments(
@@ -759,9 +912,11 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
         instrument_ids: UUID | Sequence[UUID] | None = None,
         maturity_ids: UUID | Sequence[UUID] | None = None,
         columns: Sequence[str] | None = None,
+        *,
+        year: int | None = None,
     ) -> T:
         """
-        Read instruments from the catalog.
+        Read instruments by ID, maturity ID, and maturity calendar year.
         """
 
         query = sql.SQL("""
@@ -775,18 +930,56 @@ class PostgresProvider[T: (pd.DataFrame, pl.DataFrame) = pd.DataFrame]:
                 %(maturities)s::uuid[] IS NULL
                 OR maturity_id = ANY(%(maturities)s::uuid[])
             )
+            AND (
+                %(first)s::date IS NULL
+                OR maturity_id IN (
+                    SELECT maturity_id
+                    FROM {}
+                    WHERE maturity_date BETWEEN %(first)s AND %(last)s
+                )
+            )
             ORDER BY maturity_id, strike, option_type
         """).format(
             self.build_projection(Instrument, columns),
             tables_registry.Instruments_Table.identifier,
+            tables_registry.Maturities_Table.identifier,
         )
 
+        first, last = compute_year_bounds(year) if year is not None else (None, None)
         params = {
             "ids": PostgresProvider.normalize_filter(instrument_ids, UUID),
             "maturities": PostgresProvider.normalize_filter(maturity_ids, UUID),
+            "first": first,
+            "last": last,
         }
 
         return self.read_query(query, params)
+
+    @log_method
+    def get_lseg_ref_data_coverage(
+        self,
+        product_names: str | Sequence[str] | None = None,
+        summary: bool = False,
+    ) -> T:
+        """
+        Return observed date ranges and longest runs per catalog maturity.
+        Weekday runs skip weekends but do not account for exchange holidays.
+        Set summary=True for counts per product, including products without maturities.
+        """
+
+        view = (
+            tables_registry.LSEG_RefDataProductCoverage_View
+            if summary
+            else tables_registry.LSEG_RefDataMaturityCoverage_View
+        )
+        order = sql.SQL("product_name") if summary else sql.SQL("product_name, maturity_date")
+        query = sql.SQL("""
+            SELECT *
+            FROM {}
+            WHERE %(names)s::text[] IS NULL OR product_name = ANY(%(names)s::text[])
+            ORDER BY {}
+        """).format(view.identifier, order)
+        return self.read_query(query, {"names": self.normalize_filter(product_names, str)})
 
     @log_method
     def get_reference_data(

@@ -10,6 +10,14 @@ lazy import pandas_market_calendars as mcal
 from exfa.config.enums import TradingCalendar
 
 
+def compute_year_bounds(year: int) -> tuple[Date, Date]:
+    """
+    Return the first and last dates of a calendar year, inclusive.
+    """
+
+    return Date(year, 1, 1), Date(year, 12, 31)
+
+
 def compute_us_monthly_expiry(year: int, month: int) -> Date:
     """
     Compute the standard US monthly option expiry, adjusted for exchange holidays.
