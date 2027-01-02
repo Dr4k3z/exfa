@@ -142,7 +142,12 @@ def resolve_catalog_product(
     infer_product: bool,
 ) -> Product:
     symbol = product.name.upper()
-    ids = provider.find_product_symbols(symbol, Schema.OPTIONS_DX) if infer_product else []
+
+    if symbol == "SPX":
+        ids = provider.find_products(".SPX")
+    else:
+        ids = provider.find_product_symbols(symbol, Schema.OPTIONS_DX) if infer_product else []
+
     if not ids:
         ids = provider.find_products(product.name)
     if not ids and product.name != symbol:
